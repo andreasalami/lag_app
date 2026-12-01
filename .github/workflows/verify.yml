@@ -60,6 +60,16 @@ jobs:
           node scripts/security/verify-roles.mjs
           node scripts/security/verify-tournament-saves.mjs
           node scripts/security/verify-live-menu.mjs
+          node scripts/security/verify-staff-operation-retries.mjs --embedded
+
+      - name: Test concurrent staff retries on PostgreSQL
+        run: |
+          if ! command -v pg_config >/dev/null || ! test -x "$(pg_config --bindir)/initdb"; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql
+          fi
+          export LOADTEST_PG_BIN="$(pg_config --bindir)"
+          node scripts/security/verify-staff-operation-retries.mjs
 
       - name: Setup Deno
         uses: denoland/setup-deno@v2

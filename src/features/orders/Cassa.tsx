@@ -7,6 +7,9 @@ import { StaffPageHeading, StaffPanel } from "../../components/ui/StaffPanel";
 import { pollWhileVisible, readStorage, writeStorage } from "../../lib/browser";
 import { supabase } from "../../lib/supabaseClient";
 import { useSupabaseRows } from "../../lib/useSupabaseRows";
+import { isStaffOperationResult } from "../../lib/staffOperationStore";
+import { useStaffOperation } from "../../lib/useStaffOperation";
+import { useAuth } from "../auth/AuthContext";
 import { lineTotal, reconcileCart, type Cart } from "./cart";
 import { OrderEditor } from "./OrderEditor";
 import { OrderNotes } from "./OrderNotes";
@@ -31,6 +34,15 @@ type PendingOrder = Pick<
 
 type Tab = "ordini" | "manuale";
 
+type CounterOrderPayload = {
+  p_expected_event_id: string;
+  p_alias: string;
+  p_notes: string;
+  p_items: { id: string; qty: number }[];
+  p_preparation_mode: PreparationMode;
+};
+type CounterOrderResult = { display_number: number; preparation_mode: PreparationMode };
+
 const DEVICE_ID_KEY = "lag:cash-device-id";
 
 function orderAge(createdAt: string) {
@@ -41,6 +53,16 @@ function orderAge(createdAt: string) {
 }
 
 export function Cassa() {
+  const { session } = useAuth();
+  const counterOperation = useStaffOperation<CounterOrderPayload, CounterOrderResult>(
+    session?.user.id,
+    "counter-order",
+    "create_counter_order_once",
+    (data): data is CounterOrderResult =>
+      isStaffOperationResult(data) &&
+      Number.isSafeInteger(data.display_number) &&
+      (data.preparation_mode === "immediate" || data.preparation_mode === "deferred"),
+  );
   const [tab, setTab] = useState<Tab>("ordini");
   const [pendingOrders, setPendingOrders] = useState<PendingOrder[]>([]);
   const [ordersLoading, setOrdersLoading] = useState(true);
@@ -58,7 +80,7 @@ export function Cassa() {
   const [counterNotes, setCounterNotes] = useState("");
   const [counterCart, setCounterCart] = useState<Cart>({});
   const [counterPreparation, setCounterPreparation] = useState<PreparationMode>("immediate");
-  const [confirmCounterOrder, setConfirmCounterOrder] = useState(false);
+  const [counterEvent, setCounterEvent] = useState<string | null>(null);
   const [cancelOrderModal, setCancelOrderModal] = useState(false);
   const [unlockTarget, setUnlockTarget] = useState<PendingOrder | null>(null);
   const [, setClockTick] = useState(0);
@@ -359,56 +381,97 @@ export function Cassa() {
     void refetchMenu();
   }
 
-  function requestCounterOrder() {
+  async function requestCounterOrder() {
+    if (actionBusy || counterOperation.busy || counterOperation.pending) return;
     if (counterAlias.trim().length < 2 || Object.keys(counterCart).length === 0) {
       setMessage("Inserisci alias e almeno una voce.");
       return;
     }
-    setConfirmCounterOrder(true);
+    setActionBusy(true);
+    try {
+      const { data, error } = await supabase.rpc("get_order_event_admin_state");
+      if (error || typeof data?.id !== "string" || data.permanently_closed_at) {
+        setMessage("Evento non disponibile per gli ordini manuali. Verifica prima di incassare.");
+        return;
+      }
+      setCounterEvent(data.id);
+    } catch {
+      setMessage("Evento non disponibile per gli ordini manuali. Verifica prima di incassare.");
+    } finally {
+      setActionBusy(false);
+    }
   }
 
-  async function createCounterOrder() {
-    const lines = Object.values(counterCart);
+  async function sendCounterOrder(payload?: CounterOrderPayload) {
+    if (actionBusy || counterOperation.busy) return;
     setActionBusy(true);
-    const { data, error } = await supabase.rpc("create_counter_order", {
-      p_alias: counterAlias.trim(),
-      p_notes: counterNotes.trim(),
-      p_items: lines.map((line) => ({ id: line.id, qty: line.qty })),
-      p_preparation_mode: counterPreparation,
-    });
-    setActionBusy(false);
-    setConfirmCounterOrder(false);
-    if (error || !data) {
-      const code = error?.message ?? "";
-      const menuChanged = code.includes("stock_unavailable:") || code.includes("unknown_menu_item");
-      setMessage(
-        code.includes("stock_unavailable:")
-          ? `Non disponibili (sospesi o scorte finite): ${code.split("stock_unavailable:")[1]}. Ho aggiornato il menu: controlla le righe.`
-          : code.includes("unknown_menu_item")
-            ? "Un prodotto non è più in menu. Ho aggiornato l’elenco: controlla le righe."
-            : code.includes("order_total_too_high")
-              ? "Importo troppo alto per un solo ordine: dividilo in più ordini."
-              : code.includes("kitchen_capacity_reached")
-                ? "Cucina al completo: attendi oppure scegli la preparazione successiva con il cliente. Ordine non registrato."
-                : "Ordine eccezionale non creato.",
-      );
-      // Il menu è cambiato mentre si componeva l'ordine: l'elenco e le righe si riallineano.
-      if (menuChanged) {
-        const fresh = await refetchMenu();
-        if (fresh) setCounterCart((current) => reconcileCart(current, fresh).cart);
+    setMessage(null);
+    try {
+      const result = await counterOperation.send(payload);
+      if (result.status === "busy") return;
+      setCounterEvent(null);
+      if (result.status !== "confirmed") {
+        setMessage(
+          result.status === "pending"
+            ? "Esito dell’ordine manuale da verificare. Usa Recupera invio prima di crearne un altro."
+            : "Non riesco a salvare la richiesta su questo dispositivo. L’invio non è partito.",
+        );
+        return;
       }
-      return;
+
+      if (!result.receipt.ok) {
+        const code = result.receipt.error;
+        const stockChanged = code.startsWith("stock_unavailable:");
+        const productDeleted = code === "unknown_menu_item";
+        setMessage(
+          stockChanged
+            ? `Non disponibili (sospesi o scorte finite): ${code.split("stock_unavailable:")[1]}. Controlla le righe.`
+            : productDeleted
+              ? "Un prodotto non è più in menu. Controlla le righe."
+              : code === "order_total_too_high"
+                ? "Importo troppo alto per un solo ordine: dividilo in più ordini."
+                : code === "kitchen_capacity_reached"
+                  ? "Cucina al completo: attendi oppure scegli la preparazione successiva con il cliente. Ordine non registrato."
+                  : code === "event_closed" || code === "event_changed"
+                    ? "L’evento è cambiato o è stato chiuso. L’ordine non è stato registrato."
+                    : "L’ordine manuale è stato rifiutato. Controlla i dati prima di reinviarlo.",
+        );
+        if (stockChanged || productDeleted) {
+          const fresh = await refetchMenu();
+          if (fresh) setCounterCart((current) => reconcileCart(current, fresh).cart);
+        }
+        return;
+      }
+
+      const created = result.receipt.data;
+      setMessage(
+        `Ordine #${created.display_number} pagato. ${created.preparation_mode === "deferred" ? "Cibo da attivare successivamente: conserva numero e nome ordine." : "Inviato alle postazioni."}`,
+      );
+      if (result.startedHere) {
+        setCounterAlias("");
+        setCounterNotes("");
+        setCounterCart({});
+        setCounterPreparation("immediate");
+      }
+      void refetchMenu();
+    } finally {
+      setActionBusy(false);
     }
-    const created = data as StaffOrder;
-    setMessage(
-      `Ordine #${created.display_number} pagato. ${counterPreparation === "deferred" ? "Cibo da attivare successivamente: conserva numero e nome ordine." : "Inviato alle postazioni."}`,
-    );
-    setCounterAlias("");
-    setCounterNotes("");
-    setCounterCart({});
-    setCounterPreparation("immediate");
-    void refetchMenu();
   }
+
+  const pendingCounterNotice = counterOperation.pending && (
+    <Notice className="my-4" tone="error">
+      <span className="block">C’è un ordine manuale da verificare.</span>
+      <Button
+        className="mt-2"
+        variant="staff-secondary"
+        disabled={actionBusy || counterOperation.busy}
+        onClick={() => void sendCounterOrder()}
+      >
+        Recupera invio
+      </Button>
+    </Notice>
+  );
 
   if (!stationChecked) return <p className="py-16 text-center text-sm text-(--text-secondary)">Carico...</p>;
 
@@ -416,6 +479,7 @@ export function Cassa() {
     return (
       <main className="mx-auto max-w-3xl px-4 py-8">
         <StaffPageHeading title="Casse" description="Configura questo dispositivo prima di iniziare il turno." />
+        {pendingCounterNotice}
         {message && (
           <Notice className="mb-5" onDismiss={() => setMessage(null)}>
             {message}
@@ -590,6 +654,7 @@ export function Cassa() {
         }
       />
 
+      {pendingCounterNotice}
       <SegmentedControl
         className="mt-5"
         value={tab}
@@ -705,44 +770,64 @@ export function Cassa() {
           title="Ordine manuale"
           description="L’ordine viene creato già pagato e inviato alle postazioni competenti."
         >
-          {menuLoading ? (
-            <p className="text-sm text-(--text-secondary)">Carico il menu…</p>
-          ) : (
-            <OrderEditor
-              menuItems={menuItems}
-              cart={counterCart}
-              setCart={setCounterCart}
-              alias={counterAlias}
-              setAlias={setCounterAlias}
-              notes={counterNotes}
-              setNotes={setCounterNotes}
-            />
+          {counterOperation.storageUnavailable && (
+            <Notice tone="error" className="mb-4">
+              Il browser non può salvare l’invio in sicurezza. Ricarica la pagina o usa un altro dispositivo.
+            </Notice>
           )}
-          {Object.values(counterCart).some((line) => line.category === "cibo") && (
-            <PreparationChoice value={counterPreparation} onChange={setCounterPreparation} disabled={actionBusy} />
-          )}
-          <Button
-            variant="staff-primary"
-            className="mt-4 w-full sm:w-auto"
-            onClick={requestCounterOrder}
-            disabled={actionBusy || menuLoading}
-          >
-            {actionBusy ? "Invio…" : "Conferma pagamento e invia"}
-          </Button>
+          <fieldset disabled={actionBusy || counterOperation.pending !== null} className="min-w-0">
+            {menuLoading ? (
+              <p className="text-sm text-(--text-secondary)">Carico il menu…</p>
+            ) : (
+              <OrderEditor
+                menuItems={menuItems}
+                cart={counterCart}
+                setCart={setCounterCart}
+                alias={counterAlias}
+                setAlias={setCounterAlias}
+                notes={counterNotes}
+                setNotes={setCounterNotes}
+              />
+            )}
+            {Object.values(counterCart).some((line) => line.category === "cibo") && (
+              <PreparationChoice value={counterPreparation} onChange={setCounterPreparation} disabled={actionBusy} />
+            )}
+            <Button
+              variant="staff-primary"
+              className="mt-4 w-full sm:w-auto"
+              onClick={() => void requestCounterOrder()}
+              disabled={actionBusy || counterOperation.pending !== null || menuLoading || !counterOperation.ready}
+            >
+              {actionBusy ? "Invio…" : "Conferma pagamento e invia"}
+            </Button>
+          </fieldset>
         </StaffPanel>
       )}
 
       <Modal
-        open={confirmCounterOrder}
+        open={counterEvent !== null}
         title="Confermi l’ordine in cassa?"
         dismissible={!actionBusy}
-        onClose={() => setConfirmCounterOrder(false)}
+        onClose={() => setCounterEvent(null)}
         actions={
           <>
-            <Button variant="staff-secondary" onClick={() => setConfirmCounterOrder(false)} disabled={actionBusy}>
+            <Button variant="staff-secondary" onClick={() => setCounterEvent(null)} disabled={actionBusy}>
               Torna all’ordine
             </Button>
-            <Button variant="staff-primary" onClick={() => void createCounterOrder()} disabled={actionBusy}>
+            <Button
+              variant="staff-primary"
+              onClick={() => {
+                if (!counterEvent) return;
+                void sendCounterOrder({
+                  p_expected_event_id: counterEvent,
+                  p_alias: counterAlias.trim(),
+                  p_notes: counterNotes.trim(),
+                  p_items: Object.values(counterCart).map((line) => ({ id: line.id, qty: line.qty })),
+                  p_preparation_mode: counterPreparation,
+                });
+              }}
+              disabled={actionBusy || counterOperation.pending !== null}
+            >
               {actionBusy ? "Invio…" : "Sì, pagato: invia"}
             </Button>
           </>

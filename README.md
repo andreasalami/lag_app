@@ -311,6 +311,11 @@ Il menu si modifica anche nel mezzo del servizio, senza danneggiare gli ordini.
    una sola transazione); la storia sta in `supabase/migrations/`. La CI applica
    entrambi su due database PGlite isolati e confronta l'intero catalogo, così i
    due non possono divergere senza far fallire il build.
+- Per ordini manuali, ritiri e salvataggi del menu, la richiesta in sospeso
+  resta sul dispositivo fino alla ricevuta del server. Applica la migrazione
+  `20261201100000_retry_safe_staff_operations` prima del frontend e tieni
+  `lag_private` fuori dagli schemi esposti dall’API. Dopo il deploy ricarica
+  le schermate delle postazioni così usano le nuove RPC.
 
 ## Limiti noti
 
