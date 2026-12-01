@@ -633,6 +633,57 @@ drop trigger if exists protect_order_updates on public.orders;
 drop function if exists public.protect_order_updates();
 drop function if exists public.create_order(jsonb);
 
+create schema if not exists lag_private;
+revoke all on schema lag_private from public, anon, authenticated;
+grant usage on schema lag_private to authenticated;
+
+-- Block legacy writers during the backfill and switch to the new allocator in the same transaction.
+lock table public.order_events in exclusive mode;
+create table if not exists lag_private.order_event_numbers (
+  event_id uuid primary key references public.order_events(id) on delete cascade,
+  last_number integer not null check (last_number >= 0)
+);
+alter table lag_private.order_event_numbers enable row level security;
+revoke all on lag_private.order_event_numbers from public, anon, authenticated;
+
+insert into lag_private.order_event_numbers (event_id, last_number)
+select event.id, coalesce(max(orders.display_number), 0)
+from public.order_events event
+left join public.orders orders on orders.event_id = event.id
+where not exists (select 1 from lag_private.order_event_numbers numbers where numbers.event_id = event.id)
+group by event.id
+on conflict (event_id) do nothing;
+
+create or replace function lag_private.allocate_order_number(p_event_id uuid)
+returns integer language sql set search_path = '' as $$
+  insert into lag_private.order_event_numbers as numbers (event_id, last_number)
+  values (p_event_id, 1)
+  on conflict (event_id) do update set last_number = numbers.last_number + 1
+  returning last_number;
+$$;
+revoke execute on function lag_private.allocate_order_number(uuid) from public, anon, authenticated;
+
+-- One capacity lock per event, only for operations that can change the kitchen queue.
+create or replace function lag_private.lock_kitchen_capacity(p_event_id uuid)
+returns void language sql set search_path = '' as $$
+  select pg_advisory_xact_lock(hashtext('lag_kitchen_capacity'), hashtext(p_event_id::text));
+$$;
+revoke execute on function lag_private.lock_kitchen_capacity(uuid) from public, anon, authenticated;
+
+create or replace function lag_private.check_public_order_admission(
+  p_event_id uuid, p_pending_limit integer, p_recovery_hash text
+)
+returns void language plpgsql set search_path = '' as $$
+begin
+  if (select count(*) from public.orders where event_id=p_event_id and status='in_attesa_pagamento') >= p_pending_limit
+    then raise exception 'capacity_reached'; end if;
+  if p_recovery_hash is not null and (select count(*) from public.orders
+    where recovery_token_hash=p_recovery_hash and created_at > now()-interval '1 minute') >= 3
+    then raise exception 'public_order_rate_limit'; end if;
+end;
+$$;
+revoke execute on function lag_private.check_public_order_admission(uuid, integer, text) from public, anon, authenticated;
+
 create or replace function public.apply_order_stock(p_old_items jsonb, p_new_items jsonb)
 returns void
 language plpgsql
@@ -1430,6 +1481,8 @@ begin
   if not exists (select 1 from public.profiles where id = auth.uid() and role in ('cassa', 'admin')) then
     raise exception 'not_authorized' using errcode = '42501';
   end if;
+  -- Serialize release with a claim renewal or payment of this order.
+  perform 1 from public.orders where id=p_order_id for update;
   delete from public.order_claim_devices
   where order_id = p_order_id and station = p_station
     and device_hash = encode(extensions.digest(p_device_id, 'sha256'), 'hex');
@@ -1444,6 +1497,8 @@ begin
   if not exists (select 1 from public.profiles where id = auth.uid() and role in ('cassa', 'admin')) then
     raise exception 'not_authorized' using errcode = '42501';
   end if;
+  -- Serialize release with a claim renewal or payment of this order.
+  perform 1 from public.orders where id=p_order_id for update;
   delete from public.order_claim_devices where order_id = p_order_id;
 end;
 $$;
@@ -1824,8 +1879,9 @@ returns void language plpgsql security definer set search_path=public as $$
 declare free_slots integer;
 begin
  if not exists(select 1 from public.orders where event_id=p_event_id and kitchen_state='waiting' and status in ('pagato','ritiro_parziale')) then return; end if;
- perform 1 from public.order_events where id=p_event_id and is_current and permanently_closed_at is null for update;
+ perform 1 from public.order_events where id=p_event_id and is_current and permanently_closed_at is null for share;
  if not found then return; end if;
+ perform lag_private.lock_kitchen_capacity(p_event_id);
  free_slots:=greatest(0,100-public.kitchen_occupied(p_event_id));
  if free_slots=0 then return; end if;
  update public.orders set kitchen_state='active',kitchen_started_at=now()
@@ -1849,7 +1905,7 @@ begin
  then raise exception 'claim_lost'; end if;
  has_food:=exists(select 1 from jsonb_array_elements(target.items) i where i->>'category'='cibo');
  -- Preserve an already reserved slot; new reservations follow paid customers waiting.
- perform public.promote_kitchen_waiting(target.event_id);
+ if has_food then perform public.promote_kitchen_waiting(target.event_id); end if;
  update public.orders set preparation_mode=case when has_food then p_mode else 'immediate' end,
   kitchen_state=case when not has_food then 'none' when p_mode='deferred' then 'dormant'
     when public.kitchen_occupied(target.event_id,p_order_id)<100 then 'reserved' else 'none' end
@@ -1909,10 +1965,14 @@ drop function if exists public.submit_public_order(text,text,jsonb,uuid,text,tex
 drop function if exists public.create_counter_order(text,text,jsonb);
 create or replace function public.lock_open_order_event(p_order_id uuid)
 returns void language plpgsql security definer set search_path=public as $$
+declare order_event uuid; has_food boolean;
 begin
-  perform 1 from public.order_events e join public.orders o on o.event_id=e.id
-    where o.id=p_order_id and e.is_current and e.permanently_closed_at is null for update of e;
+  -- Lifecycle lock first, kitchen capacity second (for orders with food), order row last.
+  select e.id, o.items @> '[{"category":"cibo"}]'::jsonb into order_event, has_food
+  from public.order_events e join public.orders o on o.event_id=e.id
+  where o.id=p_order_id and e.is_current and e.permanently_closed_at is null for share of e;
   if not found then raise exception 'event_closed'; end if;
+  if has_food then perform lag_private.lock_kitchen_capacity(order_event); end if;
 end;
 $$;
 revoke execute on function public.lock_open_order_event(uuid) from public,anon,authenticated;
@@ -1939,8 +1999,8 @@ declare
   existing_order public.orders%rowtype;
   normalized jsonb;
   calculated_total numeric;
-  next_number bigint;
-  pending_count integer;
+  next_number integer;
+  recovery_hash text;
   stored_mode text;
 begin
   if p_preparation_mode is null or p_preparation_mode not in ('immediate','deferred') then raise exception 'invalid_preparation_mode'; end if;
@@ -1959,10 +2019,13 @@ begin
 
   perform public.expire_unpaid_orders();
 
-  select * into event_row from public.order_events where is_current for no key update;
+  select * into event_row from public.order_events where is_current for share;
   if not found then raise exception 'no_event'; end if;
   if p_expected_event_id is not null and p_expected_event_id <> event_row.id then raise exception 'event_changed'; end if;
 
+  -- Duplicate requests wait only for their own receipt, before acquiring product locks.
+  perform pg_advisory_xact_lock(hashtext('lag_public_order_request'),
+    hashtext(event_row.id::text || ':' || p_client_request_id::text));
   select * into existing_order from public.orders
   where event_id = event_row.id and client_request_id = p_client_request_id;
   if found then
@@ -1982,16 +2045,9 @@ begin
   if event_row.manual_closed then raise exception 'ordering_paused'; end if;
   if now() < event_row.opens_at then raise exception 'not_open_yet'; end if;
   if now() > event_row.closes_at then raise exception 'ordering_closed'; end if;
-  select count(*) into pending_count from public.orders
-    where event_id = event_row.id and status = 'in_attesa_pagamento';
-  if pending_count >= event_row.max_pending_orders then raise exception 'capacity_reached'; end if;
-
-  -- The event lock already serializes creation. Retry lookup above does not consume this limit.
-  if p_recovery_token is not null and (select count(*) from public.orders
-      where recovery_token_hash = encode(extensions.digest(p_recovery_token,'sha256'),'hex')
-        and created_at > now() - interval '1 minute') >= 3 then
-    raise exception 'public_order_rate_limit';
-  end if;
+  recovery_hash := encode(extensions.digest(p_recovery_token, 'sha256'), 'hex');
+  -- Fast rejection when a cap is already full. The final check runs after allocation.
+  perform lag_private.check_public_order_admission(event_row.id, event_row.max_pending_orders, recovery_hash);
 
   normalized := public.normalize_order_items(p_items);
   if exists (select 1 from jsonb_array_elements(normalized) line where (line->>'qty')::integer > 25)
@@ -2006,10 +2062,11 @@ begin
     raise exception 'price_changed';
   end if;
   perform public.apply_order_stock('[]'::jsonb, normalized);
-  select coalesce(max(display_number), 0) + 1 into next_number
-    from public.orders where event_id = event_row.id;
   stored_mode := case when exists(select 1 from jsonb_array_elements(normalized) i where i->>'category'='cibo')
     then p_preparation_mode else 'immediate' end;
+  -- The counter serializes only final admission and insertion. Rejection rolls back number and stock.
+  next_number := lag_private.allocate_order_number(event_row.id);
+  perform lag_private.check_public_order_admission(event_row.id, event_row.max_pending_orders, recovery_hash);
 
   insert into public.orders (
     event_id, display_number, alias, notes, items, total, status,
@@ -2018,7 +2075,7 @@ begin
     event_row.id, next_number, btrim(p_alias), nullif(btrim(coalesce(p_notes, '')), ''),
     normalized, calculated_total::numeric(7,2), 'in_attesa_pagamento',
     encode(extensions.digest(p_qr_token, 'sha256'), 'hex'), p_client_request_id,
-    case when p_recovery_token is not null then encode(extensions.digest(p_recovery_token,'sha256'),'hex') end,
+    recovery_hash,
     case when p_recovery_token is not null then p_client_request_id end,
     stored_mode
   ) returning id into existing_order.id;
@@ -2048,13 +2105,11 @@ begin
   end if;
   if p_station is null or p_station !~ '^cassa_[1-5]$' then raise exception 'invalid_station'; end if;
   if p_device_id is null or length(p_device_id) not between 32 and 80 then raise exception 'invalid_device'; end if;
-  perform 1 from public.order_events e join public.orders o on o.event_id=e.id
-    where o.id=p_order_id and e.permanently_closed_at is null for update of e;
-  if not found then raise exception 'event_closed'; end if;
+  perform public.lock_open_order_event(p_order_id);
   device_hash_value := encode(extensions.digest(p_device_id, 'sha256'), 'hex');
-  delete from public.order_claim_devices where expires_at <= now();
   select * into order_row from public.orders where id = p_order_id for update;
   if not found or order_row.status <> 'in_attesa_pagamento' then raise exception 'order_not_available'; end if;
+  delete from public.order_claim_devices where order_id=p_order_id and expires_at <= now();
   if order_row.created_at <= now()-interval '60 minutes' and not exists (
     select 1 from public.order_claim_devices c where c.order_id=p_order_id and c.expires_at>now()
   ) then raise exception 'reservation_expired'; end if;
@@ -2088,16 +2143,13 @@ language plpgsql
 security definer
 set search_path = public
 as $$
-declare order_row public.orders%rowtype; event_row public.order_events%rowtype; device_hash_value text;
+declare order_row public.orders%rowtype; device_hash_value text; has_food boolean;
 begin
   if not exists (select 1 from public.profiles where id = auth.uid() and role in ('cassa', 'admin')) then
     raise exception 'not_authorized' using errcode = '42501';
   end if;
   device_hash_value := encode(extensions.digest(p_device_id, 'sha256'), 'hex');
-  select event.* into event_row from public.order_events event
-    join public.orders target on target.event_id = event.id
-    where target.id = p_order_id for update of event;
-  if not found or event_row.permanently_closed_at is not null then raise exception 'event_closed'; end if;
+  perform public.lock_open_order_event(p_order_id);
   select * into order_row from public.orders where id = p_order_id for update;
   -- Risposta persa dopo un pagamento riuscito: il nuovo tentativo deve dire che è già pagato.
   if found and order_row.status in ('pagato', 'ritiro_parziale', 'consegnato') then raise exception 'already_paid'; end if;
@@ -2105,11 +2157,14 @@ begin
     select 1 from public.order_claim_devices claims where claims.order_id = p_order_id
       and claims.station = p_station and claims.device_hash = device_hash_value and claims.expires_at > now()
   ) then raise exception 'claim_lost'; end if;
-  perform public.promote_kitchen_waiting(order_row.event_id);
-  if order_row.preparation_mode='immediate' and exists(select 1 from jsonb_array_elements(order_row.items) i where i->>'category'='cibo')
-    and public.kitchen_occupied(order_row.event_id,p_order_id)>=100 then raise exception 'kitchen_capacity_reached'; end if;
+  has_food := order_row.items @> '[{"category":"cibo"}]'::jsonb;
+  if has_food then
+    perform public.promote_kitchen_waiting(order_row.event_id);
+    if order_row.preparation_mode='immediate' and public.kitchen_occupied(order_row.event_id,p_order_id)>=100
+      then raise exception 'kitchen_capacity_reached'; end if;
+  end if;
   perform public.seed_order_fulfillment(order_row.id, order_row.items);
-  update public.orders set kitchen_state=case when not exists(select 1 from jsonb_array_elements(order_row.items) i where i->>'category'='cibo') then 'none' when order_row.preparation_mode='deferred' then 'dormant' else 'active' end,
+  update public.orders set kitchen_state=case when not has_food then 'none' when order_row.preparation_mode='deferred' then 'dormant' else 'active' end,
     kitchen_requested_at=case when order_row.preparation_mode='immediate' then clock_timestamp() end,
     kitchen_started_at=case when order_row.preparation_mode='immediate' then clock_timestamp() end,
     status = 'pagato', paid_at = now(), delivered_at = null,
@@ -2125,7 +2180,7 @@ grant execute on function public.pay_order_for_station(uuid, text, text) to auth
 create or replace function public.create_counter_order(p_alias text, p_notes text, p_items jsonb, p_preparation_mode text default 'immediate')
 returns jsonb language plpgsql security definer set search_path = public as $$
 declare event_row public.order_events%rowtype; normalized jsonb; calculated_total numeric;
-  next_number bigint; created_order public.orders%rowtype; stored_mode text;
+  next_number integer; created_order public.orders%rowtype; stored_mode text; has_food boolean;
 begin
   if not exists (select 1 from public.profiles where id = auth.uid() and role in ('cassa', 'admin')) then
     raise exception 'not_authorized' using errcode = '42501';
@@ -2133,29 +2188,33 @@ begin
   if p_preparation_mode is null or p_preparation_mode not in ('immediate','deferred') then raise exception 'invalid_preparation_mode'; end if;
   if p_alias is null or length(btrim(p_alias)) not between 2 and 32 then raise exception 'invalid_alias'; end if;
   if length(coalesce(p_notes, '')) > 300 then raise exception 'notes_too_long'; end if;
-  select * into event_row from public.order_events where is_current for update;
+  select * into event_row from public.order_events where is_current for share;
   if not found or event_row.permanently_closed_at is not null then raise exception 'event_closed'; end if;
   normalized := public.normalize_order_items(p_items);
   select sum((line->>'price')::numeric * (line->>'qty')::integer)
     into calculated_total from jsonb_array_elements(normalized) line;
   if calculated_total > 99999.99 then raise exception 'order_total_too_high'; end if;
   -- Senza cibo non c'è nulla da preparare più tardi: come per gli ordini pubblici, vale "subito".
-  stored_mode := case when exists(select 1 from jsonb_array_elements(normalized) i where i->>'category'='cibo')
-    then p_preparation_mode else 'immediate' end;
-  perform public.promote_kitchen_waiting(event_row.id);
-  if stored_mode='immediate' and exists(select 1 from jsonb_array_elements(normalized) i where i->>'category'='cibo')
-    and public.kitchen_occupied(event_row.id)>=100 then raise exception 'kitchen_capacity_reached'; end if;
+  has_food := normalized @> '[{"category":"cibo"}]'::jsonb;
+  stored_mode := case when has_food then p_preparation_mode else 'immediate' end;
+  if has_food and stored_mode='immediate' then
+    perform lag_private.lock_kitchen_capacity(event_row.id);
+    perform public.promote_kitchen_waiting(event_row.id);
+    if public.kitchen_occupied(event_row.id)>=100 then raise exception 'kitchen_capacity_reached'; end if;
+  end if;
   perform public.apply_order_stock('[]'::jsonb, normalized);
-  select coalesce(max(display_number), 0) + 1 into next_number from public.orders where event_id = event_row.id;
-  insert into public.orders (event_id, display_number, alias, notes, items, total, status, paid_at, preparation_mode)
-    values (event_row.id, next_number, btrim(p_alias), nullif(btrim(coalesce(p_notes, '')), ''),
-      normalized, calculated_total::numeric(7,2), 'pagato', now(), stored_mode) returning * into created_order;
+  next_number := lag_private.allocate_order_number(event_row.id);
+  insert into public.orders (
+    event_id, display_number, alias, notes, items, total, status, paid_at, preparation_mode,
+    kitchen_state, kitchen_requested_at, kitchen_started_at
+  ) values (
+    event_row.id, next_number, btrim(p_alias), nullif(btrim(coalesce(p_notes, '')), ''),
+    normalized, calculated_total::numeric(7,2), 'pagato', now(), stored_mode,
+    case when not has_food then 'none' when stored_mode='deferred' then 'dormant' else 'active' end,
+    case when stored_mode='immediate' then clock_timestamp() end,
+    case when stored_mode='immediate' then clock_timestamp() end
+  ) returning * into created_order;
   perform public.seed_order_fulfillment(created_order.id, created_order.items);
-  update public.orders set kitchen_state=case when not exists(select 1 from public.order_fulfillment_items where order_id=created_order.id and category='cibo') then 'none'
-    when stored_mode='deferred' then 'dormant' else 'active' end,
-    kitchen_requested_at=case when stored_mode='immediate' then clock_timestamp() end,
-    kitchen_started_at=case when stored_mode='immediate' then clock_timestamp() end
-    where id=created_order.id returning * into created_order;
   return to_jsonb(created_order) - 'qr_token_hash' - 'claimed_token_hash' - 'client_request_id';
 end;
 $$;
@@ -2609,10 +2668,22 @@ grant execute on function public.get_menu_item_commitments() to authenticated;
 
 -- La cassa usa RPC filtrate per i dati e ascolta solo la revisione della coda.
 create table if not exists public.cashier_queue_signal (
-  id boolean primary key default true check (id),
+  id smallint primary key check (id between 0 and 63),
   revision bigint not null default 0
 );
-insert into public.cashier_queue_signal (id) values (true) on conflict (id) do nothing;
+do $$
+begin
+  if exists (select 1 from pg_attribute where attrelid='public.cashier_queue_signal'::regclass
+    and attname='id' and not attisdropped and atttypid='boolean'::regtype) then
+    alter table public.cashier_queue_signal drop constraint cashier_queue_signal_id_check, alter column id drop default;
+    alter table public.cashier_queue_signal alter column id type smallint using 0::smallint;
+    alter table public.cashier_queue_signal add constraint cashier_queue_signal_id_check check (id between 0 and 63);
+  end if;
+end;
+$$;
+insert into public.cashier_queue_signal (id)
+select bucket from generate_series(0, 63) bucket
+on conflict (id) do nothing;
 alter table public.cashier_queue_signal enable row level security;
 revoke all on public.cashier_queue_signal from public, anon, authenticated;
 grant select on public.cashier_queue_signal to authenticated;
@@ -2633,7 +2704,9 @@ begin
     or (old.status <> 'in_attesa_pagamento' and new.status <> 'in_attesa_pagamento') then
     return null;
   end if;
-  update public.cashier_queue_signal set revision = revision + 1 where id;
+  -- Split the revision across rows to avoid serializing unrelated checkout operations.
+  update public.cashier_queue_signal set revision = revision + 1
+  where id = get_byte(uuid_send(case when tg_op='DELETE' then old.id else new.id end), 15) % 64;
   return null;
 end;
 $$;
@@ -2657,10 +2730,6 @@ end;
 $$;
 
 -- Receipts and writes commit together. The schema is internal to Postgres.
-create schema if not exists lag_private;
-revoke all on schema lag_private from public, anon, authenticated;
-grant usage on schema lag_private to authenticated;
-
 create table if not exists lag_private.staff_operations (
   actor_id uuid not null references auth.users(id) on delete cascade,
   operation_id uuid not null,
@@ -2732,7 +2801,7 @@ begin
 
   begin
     select id into current_event from public.order_events
-    where is_current and permanently_closed_at is null for update;
+    where is_current and permanently_closed_at is null for share;
     if not found then raise exception 'event_closed'; end if;
     if p_expected_event_id is distinct from current_event then raise exception 'event_changed'; end if;
 

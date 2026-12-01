@@ -316,6 +316,10 @@ Il menu si modifica anche nel mezzo del servizio, senza danneggiare gli ordini.
   `20261201100000_retry_safe_staff_operations` prima del frontend e tieni
   `lag_private` fuori dagli schemi esposti dall’API. Dopo il deploy ricarica
   le schermate delle postazioni così usano le nuove RPC.
+- La migrazione `20261201113000_concurrent_order_writes` inizializza la
+  numerazione per evento a partire dagli ordini esistenti. Durante
+  l'inizializzazione blocca le scritture degli ordini. La chiusura dell'evento
+  attende ancora tutte le operazioni in corso.
 
 ## Limiti noti
 

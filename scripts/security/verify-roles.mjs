@@ -42,7 +42,8 @@ await db.exec("insert into push_broadcasts(kind,title,message) values ('tourname
 assert.equal((await asUser(staff, () => db.query("select id from push_broadcasts"))).rows.length, 0);
 console.log("PASS: staff no longer reads the push history.");
 
-const revision = async () => (await db.query("select revision from cashier_queue_signal")).rows[0]?.revision;
+const revision = async () =>
+  (await db.query("select sum(revision) as revision from cashier_queue_signal having count(*) > 0")).rows[0]?.revision;
 await db.exec(
   "update order_events set manual_closed=false, opens_at=now()-interval '1 hour', closes_at=now()+interval '1 hour'",
 );
