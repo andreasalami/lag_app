@@ -3,6 +3,8 @@ import { Button } from "../../components/ui/Button";
 import { Notice } from "../../components/ui/Notice";
 import { StaffPageHeading, StaffPanel } from "../../components/ui/StaffPanel";
 import { supabase } from "../../lib/supabaseClient";
+import { isStaffOperationResult } from "../../lib/staffOperationStore";
+import { useStaffOperation } from "../../lib/useStaffOperation";
 import { useAuth } from "../auth/AuthContext";
 import { parseQrPayload } from "./orderUtils";
 import { QrScanner } from "./QrScanner";
@@ -17,9 +19,10 @@ import { OrderNotes } from "./OrderNotes";
 import { StationPicker } from "./StationPicker";
 import { useEventStation } from "./stationMemory";
 import { PickupSelection } from "./PickupSelection";
+import { DishesPanel } from "./DishesPanel";
 import { kitchenMessage } from "./PreparationChoice";
 import type { KitchenState } from "./types";
-import { isPickupSelectionValid, remainingToPickUp, selectedPickupCount } from "./pickupQuantities";
+import { isPickupSelectionValid, remainingToPickUp } from "./pickupQuantities";
 import { appHref, pollWhileVisible, readStorage, writeStorage } from "../../lib/browser";
 
 type FulfillmentItem = {
@@ -50,6 +53,17 @@ type RecentDelivery = {
   can_undo: boolean;
 };
 
+type DeliveryPayload = {
+  p_order_id: string;
+  p_station: FulfillmentStation;
+  p_items: { id: string; qty: number; expected_delivered: number }[];
+};
+type DeliveryResult = { display_number: number; status: "ritiro_parziale" | "consegnato" };
+
+const EMPTY_SELECTION = { quantities: {}, expected: {} } as {
+  quantities: Record<string, number>;
+  expected: Record<string, number>;
+};
 const SOUND_STORAGE_KEY = "lag:kitchen-sound";
 const KITCHEN_ORDER_SOUND_URL = appHref("sounds/line-simple-bell.mp3");
 let kitchenOrderAudio: HTMLAudioElement | null = null;
@@ -64,14 +78,23 @@ function playNewKitchenOrderSound() {
 
 export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
   // Il ruolo è già verificato da ProtectedOperationalPage (App.tsx) e dal database.
-  const { role } = useAuth();
+  const { role, session } = useAuth();
+  const deliveryOperation = useStaffOperation<DeliveryPayload, DeliveryResult>(
+    session?.user.id,
+    `delivery:${area}`,
+    "deliver_fulfillment_items_once",
+    (data): data is DeliveryResult =>
+      isStaffOperationResult(data) &&
+      Number.isSafeInteger(data.display_number) &&
+      (data.status === "ritiro_parziale" || data.status === "consegnato"),
+  );
   const options = area === "cucina" ? KITCHEN_STATIONS : BAR_STATIONS;
   const areaLabel = area === "cucina" ? "Cucina" : "Bar";
   // Come in Cassa: la postazione resta sul dispositivo per l'evento in corso.
   const [station, saveStation, stationChecked] = useEventStation(STATION_STORAGE_KEYS[area], options);
   const [orders, setOrders] = useState<FulfillmentOrder[]>([]);
   const [activeOrder, setActiveOrder] = useState<FulfillmentOrder | null>(null);
-  const [quantities, setQuantities] = useState<Record<string, number>>({});
+  const [pickup, setPickup] = useState(EMPTY_SELECTION);
   const [recent, setRecent] = useState<RecentDelivery[]>([]);
   const [numberSearch, setNumberSearch] = useState("");
   const [aliasSearch, setAliasSearch] = useState("");
@@ -87,7 +110,7 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
 
   const selectOrder = useCallback((order: FulfillmentOrder) => {
     setActiveOrder(order);
-    setQuantities({});
+    setPickup(EMPTY_SELECTION);
     setMessage(null);
   }, []);
 
@@ -130,21 +153,17 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
     }
   }, [soundEnabled, station]);
 
+  // Solo polling: cucina e bar non hanno permessi di lettura diretta su ordini e righe di
+  // evasione, quindi il realtime non consegnava loro nessun evento e pesava soltanto sul database.
   useEffect(() => {
     void refetch();
     if (!station) return;
-    const channel = supabase
-      .channel(`fulfillment-${area}-${station}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, () => void refetch())
-      .on("postgres_changes", { event: "*", schema: "public", table: "order_fulfillment_items" }, () => void refetch())
-      .subscribe();
-    const stopPolling = pollWhileVisible(() => void refetch(), 15_000);
+    const stopPolling = pollWhileVisible(() => void refetch(), 8_000);
     return () => {
       queueRequestId.current += 1;
       stopPolling();
-      void supabase.removeChannel(channel);
     };
-  }, [area, refetch, station]);
+  }, [refetch, station]);
 
   const filtered = useMemo(
     () => orders.filter((order) => matchesOrderSearch(order, numberSearch, aliasSearch)),
@@ -188,38 +207,82 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
     [selectOrder, station],
   );
 
-  async function confirmDelivery() {
-    if (busy || !activeOrder || !station || station === "cucina") return;
-    if (!isPickupSelectionValid(activeOrder.items, quantities)) {
+  function selectQuantities(quantities: Record<string, number>) {
+    if (!activeOrder) return;
+    setPickup((current) => ({
+      quantities,
+      expected: Object.fromEntries(
+        activeOrder.items
+          .filter((item) => quantities[item.id] > 0)
+          .map((item) => [item.id, current.expected[item.id] ?? item.delivered_quantity]),
+      ),
+    }));
+  }
+
+  async function sendDelivery(payload?: DeliveryPayload) {
+    if (busy || deliveryOperation.busy) return;
+    setBusy(true);
+    setMessage(null);
+    try {
+      const result = await deliveryOperation.send(payload);
+      if (result.status === "busy") return;
+      if (result.status !== "confirmed") {
+        setMessage(
+          result.status === "pending"
+            ? "Esito della consegna da verificare. Usa Recupera consegna."
+            : "Non riesco a salvare la richiesta su questo dispositivo. L’invio non è partito.",
+        );
+        return;
+      }
+      const belongsToOpenOrder = activeOrder?.id === result.operation.payload.p_order_id;
+      if (!result.receipt.ok) {
+        setMessage(
+          result.receipt.error === "delivery_quantities_changed"
+            ? "Le quantità sono cambiate. Verifica ciò che resta da ritirare e seleziona di nuovo."
+            : "Consegna rifiutata. Verifica lo stato dell’ordine e riprova dalla coda.",
+        );
+        if (belongsToOpenOrder) setPickup(EMPTY_SELECTION);
+        await refetch();
+        return;
+      }
+
+      const { display_number: number, status } = result.receipt.data;
+      const count = result.operation.payload.p_items.reduce((total, item) => total + item.qty, 0);
+      setMessage(
+        `Ordine #${number}: ${count} ${count === 1 ? "articolo consegnato" : "articoli consegnati"}.${status === "ritiro_parziale" ? " Il QR resta valido per i prodotti ancora da ritirare." : ""}`,
+      );
+      if (belongsToOpenOrder) {
+        setActiveOrder(null);
+        setPickup(EMPTY_SELECTION);
+      }
+      await refetch();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function confirmDelivery() {
+    if (busy || !activeOrder || !station || station === "cucina" || deliveryOperation.pending) return;
+    const items = activeOrder.items.flatMap((item) =>
+      pickup.quantities[item.id] > 0
+        ? [{ id: item.id, qty: pickup.quantities[item.id], expected_delivered: pickup.expected[item.id] }]
+        : [],
+    );
+    if (
+      !isPickupSelectionValid(activeOrder.items, pickup.quantities) ||
+      activeOrder.items.some(
+        (item) => pickup.quantities[item.id] > 0 && pickup.expected[item.id] !== item.delivered_quantity,
+      )
+    ) {
+      setPickup(EMPTY_SELECTION);
       setMessage("Le quantità disponibili sono cambiate. Controlla cosa resta da ritirare.");
       return;
     }
-    const items = activeOrder.items.flatMap((item) =>
-      (quantities[item.id] ?? 0) > 0 ? [{ id: item.id, qty: quantities[item.id] }] : [],
-    );
     if (items.length === 0) {
       setMessage("Seleziona almeno una quantità da consegnare.");
       return;
     }
-    setBusy(true);
-    setMessage(null);
-    const { error } = await supabase.rpc("deliver_fulfillment_items", {
-      p_order_id: activeOrder.id,
-      p_station: station,
-      p_items: items,
-    });
-    setBusy(false);
-    if (error) {
-      setMessage("Consegna non registrata: la coda potrebbe essere cambiata. Riprova.");
-      await refetch();
-      return;
-    }
-    const count = selectedPickupCount(quantities);
-    setMessage(
-      `Ordine #${activeOrder.display_number}: ${count} ${count === 1 ? "articolo consegnato" : "articoli consegnati"}. Il QR resta valido per i prodotti ancora da ritirare.`,
-    );
-    setActiveOrder(null);
-    await refetch();
+    void sendDelivery({ p_order_id: activeOrder.id, p_station: station, p_items: items });
   }
 
   async function activateFood() {
@@ -280,12 +343,28 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
     await refetch();
   }
 
+  const pendingDeliveryNotice = deliveryOperation.pending && (
+    <Notice tone="error" className="mb-4">
+      <span className="block">C’è una consegna da verificare.</span>
+      <Button
+        className="mt-2"
+        variant="staff-secondary"
+        disabled={busy || deliveryOperation.busy}
+        onClick={() => void sendDelivery()}
+      >
+        Recupera consegna
+      </Button>
+    </Notice>
+  );
+
   if (!stationChecked) return <p className="py-16 text-center text-sm text-(--text-secondary)">Carico...</p>;
 
   if (!station) {
     return (
       <main className="mx-auto max-w-3xl px-4 py-8">
         <StaffPageHeading title={areaLabel} description="Configura la postazione di lavoro su questo dispositivo." />
+        {pendingDeliveryNotice}
+        {message && <Notice className="mb-4">{message}</Notice>}
         <StaffPanel
           eyebrow="Configurazione dispositivo"
           title="Scegli la postazione"
@@ -312,6 +391,7 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
             </Button>
           }
         />
+        {pendingDeliveryNotice}
         {message && (
           <Notice tone="error" className="mb-4">
             {message}
@@ -360,13 +440,20 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
               })}
             </div>
           ) : (
-            <PickupSelection
-              items={activeOrder.items}
-              selection={quantities}
-              onChange={setQuantities}
-              onConfirm={() => void confirmDelivery()}
-              busy={busy}
-            />
+            <>
+              {deliveryOperation.storageUnavailable && (
+                <Notice tone="error" className="mb-4">
+                  Il browser non può salvare la consegna in sicurezza. Ricarica la pagina o usa un altro dispositivo.
+                </Notice>
+              )}
+              <PickupSelection
+                items={activeOrder.items}
+                selection={pickup.quantities}
+                onChange={selectQuantities}
+                onConfirm={confirmDelivery}
+                busy={busy || deliveryOperation.pending !== null || !deliveryOperation.ready}
+              />
+            </>
           )}
           {overview ? (
             <p className="mt-4 border-t border-(--surface-border) pt-4 text-sm text-(--text-secondary)">
@@ -389,6 +476,7 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
           </Button>
         }
       />
+      {pendingDeliveryNotice}
       {message && (
         <Notice className="mb-4" onDismiss={() => setMessage(null)}>
           {message}
@@ -460,6 +548,8 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
           )}
         </div>
       </StaffPanel>
+
+      <DishesPanel area={area} />
 
       {recent.length > 0 && (
         <StaffPanel
