@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../../components/ui/Button";
+import { Modal } from "../../components/ui/Modal";
 import { Notice } from "../../components/ui/Notice";
 import { StaffPageHeading, StaffPanel } from "../../components/ui/StaffPanel";
 import { supabase } from "../../lib/supabaseClient";
@@ -59,6 +60,9 @@ type DeliveryPayload = {
   p_items: { id: string; qty: number; expected_delivered: number }[];
 };
 type DeliveryResult = { display_number: number; status: "ritiro_parziale" | "consegnato" };
+type KitchenHoldAction = "park" | "resume";
+type KitchenHoldPayload = { p_order_id: string; p_station: FulfillmentStation; p_action: KitchenHoldAction };
+type KitchenHoldResult = { display_number: number; kitchen_state: "parked" | "waiting" | "active" };
 
 const EMPTY_SELECTION = { quantities: {}, expected: {} } as {
   quantities: Record<string, number>;
@@ -88,6 +92,15 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
       Number.isSafeInteger(data.display_number) &&
       (data.status === "ritiro_parziale" || data.status === "consegnato"),
   );
+  const holdOperation = useStaffOperation<KitchenHoldPayload, KitchenHoldResult>(
+    area === "cucina" ? session?.user.id : undefined,
+    "kitchen-hold",
+    "change_kitchen_hold_once",
+    (data): data is KitchenHoldResult =>
+      isStaffOperationResult(data) &&
+      Number.isSafeInteger(data.display_number) &&
+      (data.kitchen_state === "parked" || data.kitchen_state === "waiting" || data.kitchen_state === "active"),
+  );
   const options = area === "cucina" ? KITCHEN_STATIONS : BAR_STATIONS;
   const areaLabel = area === "cucina" ? "Cucina" : "Bar";
   // Come in Cassa: la postazione resta sul dispositivo per l'evento in corso.
@@ -99,6 +112,7 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
   const [numberSearch, setNumberSearch] = useState("");
   const [aliasSearch, setAliasSearch] = useState("");
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [parkOrderId, setParkOrderId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -141,7 +155,11 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
     setActiveOrder((current) =>
       current
         ? (next.find((order) => order.id === current.id) ??
-          (current.kitchen_state === "dormant" || current.kitchen_state === "waiting" ? current : null))
+          (current.kitchen_state === "dormant" ||
+          current.kitchen_state === "waiting" ||
+          current.kitchen_state === "parked"
+            ? current
+            : null))
         : null,
     );
     if (station !== "cucina") {
@@ -303,10 +321,69 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
       }
       setActiveOrder((current) => (current ? { ...current, kitchen_state: data.kitchen_state } : null));
       setMessage(
-        data.kitchen_state === "waiting"
-          ? "Ordine attivato: entrerà in cucina appena si libera un posto."
-          : "Preparazione avviata.",
+        data.kitchen_state === "parked"
+          ? "L’ordine è stato messo da parte."
+          : data.kitchen_state === "waiting"
+            ? "Ordine attivato: entrerà in cucina appena si libera un posto."
+            : "Preparazione avviata.",
       );
+      await refetch();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function changeKitchenHold(action?: KitchenHoldAction) {
+    if (busy || holdOperation.busy) return;
+    const payload =
+      action && activeOrder && station
+        ? { p_order_id: activeOrder.id, p_station: station, p_action: action }
+        : undefined;
+    if (action && !payload) return;
+    setParkOrderId(null);
+    setBusy(true);
+    setMessage(null);
+    try {
+      const result = await holdOperation.send(payload);
+      if (result.status === "busy") return;
+      if (result.status !== "confirmed") {
+        setMessage(
+          result.status === "pending"
+            ? "Esito da verificare. Usa Recupera aggiornamento."
+            : "Il dispositivo non può salvare l’operazione. L’invio non è partito.",
+        );
+        return;
+      }
+
+      if (activeOrder?.id === result.operation.payload.p_order_id) {
+        // A recovered receipt may be older than the order's current state.
+        const { data, error } = await supabase.rpc("get_fulfillment_order_by_number", {
+          p_display_number: activeOrder.display_number,
+          p_station: result.operation.payload.p_station,
+        });
+        const current = data as FulfillmentOrder | null;
+        setActiveOrder(
+          !error && current?.id === activeOrder.id && result.operation.payload.p_station === station ? current : null,
+        );
+        setPickup(EMPTY_SELECTION);
+      }
+
+      if (!result.receipt.ok) {
+        setMessage(
+          result.receipt.error === "event_closed"
+            ? "Evento chiuso."
+            : "Lo stato dell’ordine è cambiato. Controlla la coda o riapri l’ordine.",
+        );
+      } else {
+        const { display_number: number, kitchen_state: state } = result.receipt.data;
+        setMessage(
+          state === "parked"
+            ? `Ordine #${number} messo da parte. Il QR resta valido.`
+            : state === "waiting"
+              ? `Ordine #${number} rimesso in coda. Entrerà in cucina appena si libera un posto.`
+              : `Ordine #${number} riattivato in cucina.`,
+        );
+      }
       await refetch();
     } finally {
       setBusy(false);
@@ -343,18 +420,35 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
     await refetch();
   }
 
-  const pendingDeliveryNotice = deliveryOperation.pending && (
-    <Notice tone="error" className="mb-4">
-      <span className="block">C’è una consegna da verificare.</span>
-      <Button
-        className="mt-2"
-        variant="staff-secondary"
-        disabled={busy || deliveryOperation.busy}
-        onClick={() => void sendDelivery()}
-      >
-        Recupera consegna
-      </Button>
-    </Notice>
+  const pendingNotices = (
+    <>
+      {deliveryOperation.pending && (
+        <Notice tone="error" className="mb-4">
+          <span className="block">C’è una consegna da verificare.</span>
+          <Button
+            className="mt-2"
+            variant="staff-secondary"
+            disabled={busy || deliveryOperation.busy}
+            onClick={() => void sendDelivery()}
+          >
+            Recupera consegna
+          </Button>
+        </Notice>
+      )}
+      {holdOperation.pending && (
+        <Notice tone="error" className="mb-4">
+          <span className="block">C’è un aggiornamento della cucina da verificare.</span>
+          <Button
+            className="mt-2"
+            variant="staff-secondary"
+            disabled={busy || holdOperation.busy}
+            onClick={() => void changeKitchenHold()}
+          >
+            Recupera aggiornamento
+          </Button>
+        </Notice>
+      )}
+    </>
   );
 
   if (!stationChecked) return <p className="py-16 text-center text-sm text-(--text-secondary)">Carico...</p>;
@@ -363,7 +457,7 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
     return (
       <main className="mx-auto max-w-3xl px-4 py-8">
         <StaffPageHeading title={areaLabel} description="Configura la postazione di lavoro su questo dispositivo." />
-        {pendingDeliveryNotice}
+        {pendingNotices}
         {message && <Notice className="mb-4">{message}</Notice>}
         <StaffPanel
           eyebrow="Configurazione dispositivo"
@@ -378,8 +472,13 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
 
   if (activeOrder) {
     const overview = station === "cucina";
-    const foodDormant =
-      area === "cucina" && (activeOrder.kitchen_state === "dormant" || activeOrder.kitchen_state === "waiting");
+    const foodPaused =
+      area === "cucina" &&
+      (activeOrder.kitchen_state === "dormant" ||
+        activeOrder.kitchen_state === "waiting" ||
+        activeOrder.kitchen_state === "parked");
+    const canPark = overview && activeOrder.kitchen_state === "active";
+    const holdDisabled = busy || !holdOperation.ready || holdOperation.pending !== null;
     return (
       <main className="mx-auto max-w-3xl px-4 py-8">
         <StaffPageHeading
@@ -391,7 +490,7 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
             </Button>
           }
         />
-        {pendingDeliveryNotice}
+        {pendingNotices}
         {message && (
           <Notice tone="error" className="mb-4">
             {message}
@@ -405,9 +504,19 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
           }
         >
           <OrderNotes notes={activeOrder.notes} />
-          {foodDormant && (
+          {(canPark || (foodPaused && activeOrder.kitchen_state === "parked")) && holdOperation.storageUnavailable && (
+            <Notice tone="error" className="mb-4">
+              Il dispositivo non può salvare gli aggiornamenti della cucina. Ricarica la pagina o usa un altro
+              dispositivo.
+            </Notice>
+          )}
+          {foodPaused && (
             <div className="mb-4 rounded-2xl border border-(--accent-primary) p-4">
-              <p className="text-sm">{kitchenMessage(activeOrder.kitchen_state)}</p>
+              <p className="text-sm">
+                {activeOrder.kitchen_state === "parked"
+                  ? "Il cibo è stato messo da parte. Il residuo è già pagato."
+                  : kitchenMessage(activeOrder.kitchen_state)}
+              </p>
               {activeOrder.kitchen_state === "dormant" && (
                 <Button
                   variant="staff-primary"
@@ -418,9 +527,19 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
                   Avvia preparazione del cibo
                 </Button>
               )}
+              {activeOrder.kitchen_state === "parked" && (
+                <Button
+                  variant="staff-primary"
+                  className="mt-3 w-full"
+                  disabled={holdDisabled}
+                  onClick={() => void changeKitchenHold("resume")}
+                >
+                  Rimetti in coda
+                </Button>
+              )}
             </div>
           )}
-          {overview || foodDormant ? (
+          {overview || foodPaused ? (
             <div className="flex flex-col gap-3">
               {activeOrder.items.map((item) => {
                 const remaining = remainingToPickUp(item);
@@ -460,7 +579,35 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
               La consegna viene registrata dalle singole postazioni.
             </p>
           ) : null}
+          {canPark && (
+            <Button
+              variant="staff-secondary"
+              className="mt-4 w-full"
+              disabled={holdDisabled}
+              onClick={() => setParkOrderId(activeOrder.id)}
+            >
+              Metti da parte
+            </Button>
+          )}
         </StaffPanel>
+        <Modal
+          open={canPark && parkOrderId === activeOrder.id}
+          title={`Metti da parte l’ordine #${activeOrder.display_number}`}
+          dismissible
+          onClose={() => setParkOrderId(null)}
+          actions={
+            <>
+              <Button variant="staff-secondary" onClick={() => setParkOrderId(null)}>
+                Indietro
+              </Button>
+              <Button variant="staff-primary" disabled={holdDisabled} onClick={() => void changeKitchenHold("park")}>
+                Conferma
+              </Button>
+            </>
+          }
+        >
+          Liberi un posto in cucina. Il cibo residuo resta pagato e potrai rimetterlo in coda con lo stesso QR.
+        </Modal>
       </main>
     );
   }
@@ -476,7 +623,7 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
           </Button>
         }
       />
-      {pendingDeliveryNotice}
+      {pendingNotices}
       {message && (
         <Notice className="mb-4" onDismiss={() => setMessage(null)}>
           {message}

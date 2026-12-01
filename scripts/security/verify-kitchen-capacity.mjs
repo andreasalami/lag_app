@@ -148,7 +148,12 @@ console.log(
   "PASS: dormant food reserves stock once, stays out of kitchen; beer remains available; duplicate activation preserves queue time and stock.",
 );
 await asUser(cashiers[4].id, () => rpc("release_order_for_station", [held[4].order_id, "cassa_5", cashiers[4].device]));
-await asUser(kitchen, () => rpc("get_fulfillment_queue", ["cucina"]));
+await db.exec("begin read only");
+assert.ok(
+  !(await asUser(kitchen, () => rpc("get_fulfillment_queue", ["cucina"]))).some((o) => o.id === sleeping.order_id),
+);
+await db.exec("commit");
+await db.exec("select lag_private.promote_current_kitchen_queue()");
 assert.equal((await row(sleeping.order_id)).kitchen_state, "active");
 assert.equal(await occupied(), 100);
 assert.equal((await claim(held[4], 4)).kitchen_state, "none");
@@ -180,6 +185,48 @@ await asUser(kitchen, () =>
   rpc("deliver_fulfillment_items", [sleeping.order_id, "secondi", JSON.stringify([{ id: food, qty: 1 }])]),
 );
 assert.equal((await row(sleeping.order_id)).kitchen_state, "active");
+const hold = (operation, action, station = "cucina", actor = kitchen) =>
+  asUser(actor, () => rpc("change_kitchen_hold_once", [operation, sleeping.order_id, station, action]));
+await assert.rejects(hold(crypto.randomUUID(), "park", "cucina", null), /permission denied/);
+await assert.rejects(hold(crypto.randomUUID(), "park", "cucina", bar), /not_authorized/);
+await assert.rejects(hold(crypto.randomUUID(), "park", "secondi"), /not_authorized/);
+const beforePark = await stocks();
+const paidAt = (await row(sleeping.order_id)).paid_at;
+const parkId = crypto.randomUUID();
+const parked = await hold(parkId, "park");
+assert.equal(parked.data.kitchen_state, "parked");
+assert.equal(await occupied(), 99);
+assert.ok(
+  !(await asUser(kitchen, () => rpc("get_fulfillment_queue", ["cucina"]))).some((o) => o.id === sleeping.order_id),
+);
+assert.ok((await asUser(bar, () => rpc("get_fulfillment_queue", ["birre"]))).some((o) => o.id === sleeping.order_id));
+const found = await asUser(kitchen, () => rpc("get_fulfillment_order_by_qr", [sleeping.qr_token, "cucina"]));
+assert.equal(found.kitchen_state, "parked");
+assert.equal(found.items[0].delivered_quantity, 1);
+assert.equal(
+  (await asUser(kitchen, () => rpc("get_fulfillment_order_by_number", [sleeping.display_number, "secondi"]))).id,
+  sleeping.order_id,
+);
+assert.equal(
+  (await asUser(null, () => rpc("get_public_order_statuses", [[sleeping.qr_token]])))[0].kitchen_state,
+  "parked",
+);
+await assert.rejects(
+  asUser(kitchen, () =>
+    rpc("deliver_fulfillment_items", [sleeping.order_id, "secondi", JSON.stringify([{ id: food, qty: 1 }])]),
+  ),
+  /kitchen_not_active/,
+);
+const resumed = await hold(crypto.randomUUID(), "resume", "secondi");
+assert.equal(resumed.data.kitchen_state, "active");
+assert.deepEqual(await hold(parkId, "park"), parked);
+assert.equal((await row(sleeping.order_id)).kitchen_state, "active");
+assert.deepEqual(await hold(crypto.randomUUID(), "resume"), { ok: false, error: "kitchen_state_changed" });
+assert.deepEqual((await row(sleeping.order_id)).paid_at, paidAt);
+assert.deepEqual(await stocks(), beforePark);
+console.log(
+  "PASS: parked paid food releases a slot, keeps the original QR and partial pickup, and cannot be parked again by a stale retry.",
+);
 await asUser(kitchen, () =>
   rpc("deliver_fulfillment_items", [sleeping.order_id, "secondi", JSON.stringify([{ id: food, qty: 1 }])]),
 );
@@ -196,6 +243,7 @@ assert.equal(await occupied(), 99);
 await assert.rejects(pay(expiring, 0), /claim_lost/);
 console.log("PASS: expired cashier reservation releases its slot and cannot confirm payment.");
 await asUser(admin, () => rpc("close_order_event", []));
+assert.deepEqual(await hold(crypto.randomUUID(), "park"), { ok: false, error: "event_closed" });
 await assert.rejects(
   asUser(kitchen, () => rpc("activate_kitchen_order", [held[4].order_id, "secondi"])),
   /event_closed/,

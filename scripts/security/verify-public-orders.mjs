@@ -38,7 +38,7 @@ async function asUser(id, action) {
     await db.exec("reset role");
   }
 }
-async function rpc(name, values) {
+async function rpc(name, values = []) {
   // Order creation represents a server request AFTER proof validation, never a browser RPC.
   const role = (await db.query("select current_user as role")).rows[0].role;
   if (name === "submit_public_order") await db.exec("set role service_role");
@@ -111,17 +111,23 @@ await asUser(admin, async () => {
 for (const order of [abandoned, claimed, paid])
   await db.query("update orders set created_at=now()-interval '61 minutes' where id=$1", [order.order_id]);
 const before = await stock();
+await db.exec("begin read only");
 const states = await asUser(null, () =>
   rpc("get_public_order_statuses", [[abandoned.token, claimed.token, paid.token]]),
 );
+await asUser(null, () => rpc("get_ordering_catalog"));
+await asUser(admin, () => rpc("get_cashier_pending_orders"));
+await db.exec("commit");
 assert.equal(states.find((o) => o.order_id === abandoned.order_id).status, "annullato");
 assert.equal(states.find((o) => o.order_id === claimed.order_id).status, "in_attesa_pagamento");
 assert.equal(states.find((o) => o.order_id === paid.order_id).status, "pagato");
+assert.equal(await stock(), before);
+assert.equal(await rpc("expire_unpaid_orders"), 1);
 assert.equal(await stock(), before + 10);
 const stored = (await db.query("select alias,notes from orders where id=$1", [abandoned.order_id])).rows[0];
 assert.equal(stored.alias, null);
 assert.equal(stored.notes, null);
-await asUser(null, () => rpc("get_ordering_status", []));
+assert.equal(await rpc("expire_unpaid_orders"), 0);
 assert.equal(await stock(), before + 10);
 console.log("PASS: expired stock restored exactly once; active cashier claim and paid order preserved; notes erased.");
 await db.query("update order_claim_devices set expires_at=now()-interval '1 second' where order_id=$1", [
@@ -131,7 +137,9 @@ await assert.rejects(
   asUser(admin, () => rpc("claim_order_for_station", [claimed.order_id, "cassa_1", device])),
   /reservation_expired/,
 );
-await asUser(admin, () => rpc("get_cashier_pending_orders", []));
+const queue = await asUser(admin, () => rpc("get_cashier_pending_orders", []));
+assert.ok(!queue.some((order) => order.id === claimed.order_id));
+assert.equal(await rpc("expire_unpaid_orders"), 1);
 assert.equal(await stock(), before + 12);
 const fresh = await submit([{ id: beer, qty: 1 }]);
 await db.query("update orders set created_at=now()-interval '59 minutes' where id=$1", [fresh.order_id]);

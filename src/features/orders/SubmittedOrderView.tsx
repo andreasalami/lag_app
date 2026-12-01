@@ -115,7 +115,10 @@ export function SubmittedOrderView({
         <p className={`text-sm ${orderStatusClassName(order.status)}`}>
           {order.event_closed_at
             ? "Evento concluso. Questo ordine resta nello storico; il QR non è più utilizzabile per il ritiro."
-            : order.status === "pagato" && (order.kitchen_state === "dormant" || order.kitchen_state === "waiting")
+            : order.status === "pagato" &&
+                (order.kitchen_state === "dormant" ||
+                  order.kitchen_state === "waiting" ||
+                  order.kitchen_state === "parked")
               ? "Pagamento registrato."
               : statusMessage(order.status)}
         </p>
@@ -179,7 +182,11 @@ export function SubmittedOrderView({
                 </span>
               </span>
               <span className={`shrink-0 text-xs font-semibold ${orderStatusClassName(item.status)}`}>
-                {item.event_closed_at ? "Evento concluso" : ORDER_STATUS_LABELS[item.status]}
+                {item.event_closed_at
+                  ? "Evento concluso"
+                  : item.kitchen_state === "parked"
+                    ? "Cibo messo da parte"
+                    : ORDER_STATUS_LABELS[item.status]}
               </span>
             </button>
           ))}

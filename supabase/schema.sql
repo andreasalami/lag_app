@@ -670,12 +670,39 @@ returns void language sql set search_path = '' as $$
 $$;
 revoke execute on function lag_private.lock_kitchen_capacity(uuid) from public, anon, authenticated;
 
+-- Projection and cleanup share the same reservation and retention rules.
+create or replace function lag_private.pending_order_expired(p_order_id uuid, p_created_at timestamptz, p_at timestamptz)
+returns boolean language plpgsql stable set search_path = '' as $$
+begin
+  return p_created_at <= p_at - interval '60 minutes' and not exists (
+    select 1 from public.order_claim_devices where order_id = p_order_id and expires_at > p_at
+  );
+end;
+$$;
+revoke execute on function lag_private.pending_order_expired(uuid, timestamptz, timestamptz) from public, anon, authenticated;
+
+create or replace function lag_private.effective_order_status(p_order_id uuid, p_status text, p_created_at timestamptz)
+returns text language sql stable set search_path = '' as $$
+  select case when p_status = 'in_attesa_pagamento'
+    and lag_private.pending_order_expired(p_order_id, p_created_at, statement_timestamp())
+    then 'annullato' else p_status end;
+$$;
+revoke execute on function lag_private.effective_order_status(uuid, text, timestamptz) from public, anon, authenticated;
+
+create or replace function lag_private.order_personal_data_expired(p_status text, p_delivered_at timestamptz)
+returns boolean language sql stable set search_path = '' as $$
+  select p_status = 'annullato'
+    or (p_status = 'consegnato' and coalesce(p_delivered_at <= statement_timestamp() - interval '5 minutes', false));
+$$;
+revoke execute on function lag_private.order_personal_data_expired(text, timestamptz) from public, anon, authenticated;
+
 create or replace function lag_private.check_public_order_admission(
   p_event_id uuid, p_pending_limit integer, p_recovery_hash text
 )
 returns void language plpgsql set search_path = '' as $$
 begin
-  if (select count(*) from public.orders where event_id=p_event_id and status='in_attesa_pagamento') >= p_pending_limit
+  if (select count(*) from public.orders o where o.event_id=p_event_id and o.status='in_attesa_pagamento'
+    and not lag_private.pending_order_expired(o.id, o.created_at, clock_timestamp())) >= p_pending_limit
     then raise exception 'capacity_reached'; end if;
   if p_recovery_hash is not null and (select count(*) from public.orders
     where recovery_token_hash=p_recovery_hash and created_at > now()-interval '1 minute') >= 3
@@ -748,33 +775,43 @@ $$;
 
 revoke execute on function public.apply_order_stock(jsonb, jsonb) from public, anon, authenticated;
 
--- Lazy expiry: no scheduler or paid infrastructure. Reads/checkout release old stock.
+-- Release one bounded batch, skipping orders in use by cashiers.
 create or replace function public.expire_unpaid_orders()
-returns integer language plpgsql security definer set search_path = public as $$
-declare current_event uuid; expired_order record; released integer := 0;
+returns integer language plpgsql security definer set search_path = '' as $$
+declare
+  current_event uuid;
+  candidates uuid[];
+  expired uuid[];
+  reserved_items jsonb;
+  cutoff timestamptz := clock_timestamp();
 begin
-  -- Avoid acquiring an event lock on ordinary reads when there is no work.
-  if not exists (select 1 from public.orders o join public.order_events e on e.id=o.event_id
-    where e.is_current and e.permanently_closed_at is null
-      and o.status='in_attesa_pagamento' and o.created_at <= now()-interval '60 minutes'
-      and not exists (select 1 from public.order_claim_devices c where c.order_id=o.id and c.expires_at>now()))
-    then return 0; end if;
+  if not pg_try_advisory_xact_lock(hashtext('lag_order_maintenance'), 1) then return 0; end if;
   select id into current_event from public.order_events
-    where is_current and permanently_closed_at is null for update;
+  where is_current and permanently_closed_at is null for share skip locked;
   if not found then return 0; end if;
-  for expired_order in select o.id,o.items from public.orders o
-    where o.event_id=current_event and o.status='in_attesa_pagamento'
-      and o.created_at <= now()-interval '60 minutes'
-      and not exists (select 1 from public.order_claim_devices c where c.order_id=o.id and c.expires_at>now())
-    order by o.id for update of o
-  loop
-    perform public.apply_order_stock(expired_order.items,'[]'::jsonb);
-    update public.orders set status='annullato',cancelled_at=now(),alias=null,notes=null,
-      claimed_token_hash=null,claim_expires_at=null where id=expired_order.id;
-    delete from public.order_claim_devices where order_id=expired_order.id;
-    released := released+1;
-  end loop;
-  return released;
+
+  select array(
+    select o.id from public.orders o
+    where o.event_id = current_event and o.status = 'in_attesa_pagamento'
+      and o.created_at <= cutoff - interval '60 minutes'
+      and lag_private.pending_order_expired(o.id, o.created_at, cutoff)
+    order by o.created_at, o.id limit 50 for update of o skip locked
+  ) into candidates;
+
+  -- Recheck leases in a new statement after acquiring order locks.
+  select array_agg(o.id) into expired from public.orders o
+  where o.id = any(candidates) and lag_private.pending_order_expired(o.id, o.created_at, clock_timestamp());
+  if expired is null then return 0; end if;
+
+  select coalesce(jsonb_agg(line), '[]'::jsonb) into reserved_items
+  from public.orders o cross join lateral jsonb_array_elements(o.items) as lines(line)
+  where o.id = any(expired);
+  perform public.apply_order_stock(reserved_items, '[]'::jsonb);
+  update public.orders set status = 'annullato', cancelled_at = clock_timestamp(), alias = null, notes = null,
+    claimed_token_hash = null, claim_expires_at = null
+  where id = any(expired);
+  delete from public.order_claim_devices where order_id = any(expired);
+  return cardinality(expired);
 end;
 $$;
 revoke execute on function public.expire_unpaid_orders() from public, anon, authenticated;
@@ -782,15 +819,23 @@ create index if not exists orders_pending_expiry_idx on public.orders(event_id,c
   where status='in_attesa_pagamento';
 
 create or replace function public.purge_completed_order_personal_data()
-returns void language plpgsql security definer set search_path=public as $$
+returns void language plpgsql security definer set search_path = '' as $$
 begin
- perform 1 from public.orders
-  where (alias is not null or notes is not null) and
-    (status='annullato' or (status='consegnato' and delivered_at <= now()-interval '5 minutes'))
-  order by id for update;
- update public.orders set alias=null,notes=null
-  where (alias is not null or notes is not null) and
-    (status='annullato' or (status='consegnato' and delivered_at <= now()-interval '5 minutes'));
+  with batch as (
+    select id from public.orders
+    where (alias is not null or notes is not null)
+      and (status = 'annullato' or (status = 'consegnato' and delivered_at <= statement_timestamp() - interval '5 minutes'))
+    order by status, delivered_at, id limit 200 for update skip locked
+  )
+  update public.orders o set alias = null, notes = null from batch where o.id = batch.id;
+
+  with batch as (
+    select order_id, device_hash from public.order_claim_devices
+    where expires_at <= statement_timestamp()
+    order by expires_at, order_id, device_hash limit 200 for update skip locked
+  )
+  delete from public.order_claim_devices c using batch
+  where c.order_id = batch.order_id and c.device_hash = batch.device_hash;
 end;
 $$;
 revoke execute on function public.purge_completed_order_personal_data() from public,anon,authenticated;
@@ -799,7 +844,7 @@ create index if not exists orders_personal_data_cleanup_idx on public.orders(sta
 
 create or replace function public.get_ordering_status()
 returns jsonb
-language plpgsql
+language plpgsql stable
 security definer
 set search_path = public
 as $$
@@ -808,12 +853,11 @@ declare
   pending_count integer;
   reason text;
 begin
-  perform public.expire_unpaid_orders();
-  perform public.purge_completed_order_personal_data();
   select * into event_row from public.order_events where is_current limit 1;
   if not found then return jsonb_build_object('accepting', false, 'reason', 'no_event'); end if;
-  select count(*) into pending_count from public.orders
-    where event_id = event_row.id and status = 'in_attesa_pagamento';
+  select count(*) into pending_count from public.orders o
+    where o.event_id = event_row.id and o.status = 'in_attesa_pagamento'
+      and not lag_private.pending_order_expired(o.id, o.created_at, statement_timestamp());
   reason := case
     when event_row.permanently_closed_at is not null then 'event_closed'
     when event_row.manual_closed then 'ordering_paused'
@@ -863,7 +907,7 @@ drop function if exists public.deliver_order_by_qr(text);
 
 create or replace function public.get_order_event_admin_state()
 returns jsonb
-language plpgsql
+language plpgsql stable
 security definer
 set search_path = public
 as $$
@@ -873,8 +917,9 @@ begin
     raise exception 'not_authorized' using errcode = '42501';
   end if;
   select * into event_row from public.order_events where is_current limit 1;
-  select count(*) into pending_count from public.orders
-    where event_id = event_row.id and status = 'in_attesa_pagamento';
+  select count(*) into pending_count from public.orders o
+    where o.event_id = event_row.id and o.status = 'in_attesa_pagamento'
+      and not lag_private.pending_order_expired(o.id, o.created_at, statement_timestamp());
   return to_jsonb(event_row) || jsonb_build_object('pending_count', pending_count);
 end;
 $$;
@@ -1275,7 +1320,7 @@ $$;
 
 -- Il client deve conoscere la sottosezione per mostrare e instradare ogni voce.
 create or replace function public.get_ordering_catalog()
-returns jsonb language plpgsql security definer set search_path = public as $$
+returns jsonb language plpgsql stable security definer set search_path = public as $$
 declare status_payload jsonb; catalog jsonb;
 begin
   status_payload := public.get_ordering_status();
@@ -1303,6 +1348,9 @@ create table if not exists public.order_claim_devices (
 );
 create index if not exists order_claim_devices_active_idx
   on public.order_claim_devices (order_id, expires_at);
+create index if not exists order_claim_devices_expiry_idx
+  on public.order_claim_devices (expires_at);
+
 alter table public.order_claim_devices enable row level security;
 revoke all on public.order_claim_devices from public, anon, authenticated;
 
@@ -1417,7 +1465,7 @@ $$;
 
 create or replace function public.get_cashier_pending_orders()
 returns jsonb
-language plpgsql
+language plpgsql stable
 security definer
 set search_path = public
 as $$
@@ -1426,9 +1474,6 @@ begin
   if not exists (select 1 from public.profiles where id = auth.uid() and role in ('cassa', 'admin')) then
     raise exception 'not_authorized' using errcode = '42501';
   end if;
-  perform public.expire_unpaid_orders();
-  perform public.purge_completed_order_personal_data();
-  delete from public.order_claim_devices where expires_at <= now();
   select coalesce(jsonb_agg(to_jsonb(queue_row) order by queue_row.created_at), '[]'::jsonb)
   into result from (
     select orders_row.id, orders_row.event_id, orders_row.display_number,
@@ -1438,9 +1483,11 @@ begin
     left join lateral (
       select min(station) station, max(expires_at) expires_at
       from public.order_claim_devices
-      where order_id = orders_row.id and expires_at > now()
+      where order_id = orders_row.id and expires_at > statement_timestamp()
     ) claim on true
-    where orders_row.status = 'in_attesa_pagamento'
+    join public.order_events e on e.id = orders_row.event_id
+    where e.is_current and e.permanently_closed_at is null and orders_row.status = 'in_attesa_pagamento'
+      and (orders_row.created_at > statement_timestamp() - interval '60 minutes' or claim.expires_at is not null)
   ) queue_row;
   return result;
 end;
@@ -1545,14 +1592,14 @@ revoke execute on function public.fulfillment_station_allowed(text) from public,
 -- All order mutations lock the event before the order, then delivery/stock rows.
 
 create or replace function public.get_recent_fulfillment_deliveries(p_station text)
-returns jsonb language plpgsql security definer set search_path = public as $$
+returns jsonb language plpgsql stable security definer set search_path = public as $$
 declare result jsonb;
 begin
   if not public.fulfillment_station_allowed(p_station) then raise exception 'not_authorized' using errcode = '42501'; end if;
-  perform public.purge_completed_order_personal_data();
   select coalesce(jsonb_agg(jsonb_build_object(
     'id', delivery.id, 'order_id', delivery.order_id,
-    'display_number', orders_row.display_number, 'alias', orders_row.alias,
+    'display_number', orders_row.display_number, 'alias', case when not lag_private.order_personal_data_expired(orders_row.status, orders_row.delivered_at)
+      then orders_row.alias end,
     'station', delivery.station, 'quantities', delivery.quantities,
     'created_at', delivery.created_at, 'can_undo', delivery.created_at > now() - interval '5 minutes'
   ) order by delivery.created_at desc), '[]'::jsonb) into result
@@ -1823,17 +1870,20 @@ revoke execute on function public.get_my_pending_push_broadcast() from public,an
 grant execute on function public.get_my_pending_push_broadcast() to authenticated;
 
 create or replace function public.recover_order_history(p_token text,p_before uuid default null)
-returns jsonb language plpgsql security definer set search_path=public as $$
+returns jsonb language plpgsql stable security definer set search_path=public as $$
 declare token_hash text; result jsonb;
 begin
  if p_token is null or p_token !~ '^[A-Za-z0-9_-]{43}$' then raise exception 'invalid_recovery_token'; end if;
  token_hash:=encode(extensions.digest(p_token,'sha256'),'hex');
- perform public.expire_unpaid_orders();
- perform public.purge_completed_order_personal_data();
  select coalesce(jsonb_agg(to_jsonb(page) order by page.created_at desc,page.order_id desc),'[]'::jsonb) into result from (
-  select o.id order_id,o.event_id,e.name event_name,o.display_number,coalesce(o.alias,'Ordine #'||o.display_number) alias,o.notes,o.items,o.total,o.status,o.created_at,
+  select o.id order_id, o.event_id, e.name event_name, o.display_number,
+    coalesce(case when not privacy.hidden then o.alias end, 'Ordine #' || o.display_number) alias,
+    case when not privacy.hidden then o.notes end notes, o.items, o.total, effective.status, o.created_at,
+    o.preparation_mode, o.kitchen_state,
     public.recovery_order_qr(p_token,o.recovery_request_id) qr_token,e.permanently_closed_at event_closed_at
   from public.orders o join public.order_events e on e.id=o.event_id
+  cross join lateral (select lag_private.effective_order_status(o.id, o.status, o.created_at) status) effective
+  cross join lateral (select lag_private.order_personal_data_expired(effective.status, o.delivered_at) hidden) privacy
   where o.recovery_token_hash=token_hash and o.recovery_request_id is not null
     and (p_before is null or (o.created_at,o.id)<(select created_at,id from public.orders where id=p_before and recovery_token_hash=token_hash))
   order by o.created_at desc,o.id desc limit 50
@@ -1854,7 +1904,10 @@ grant execute on function public.has_push_subscription(text,text) to anon,authen
 -- Deferred preparation and shared kitchen admission (100 slots).
 
 alter table public.orders add column if not exists preparation_mode text not null default 'immediate' check(preparation_mode in ('immediate','deferred'));
-alter table public.orders add column if not exists kitchen_state text not null default 'none' check(kitchen_state in ('none','reserved','dormant','waiting','active','done'));
+alter table public.orders add column if not exists kitchen_state text not null default 'none';
+alter table public.orders drop constraint if exists orders_kitchen_state_check;
+alter table public.orders add constraint orders_kitchen_state_check
+  check (kitchen_state in ('none', 'reserved', 'dormant', 'waiting', 'active', 'parked', 'done'));
 alter table public.orders add column if not exists kitchen_requested_at timestamptz;
 alter table public.orders add column if not exists kitchen_started_at timestamptz;
 create index if not exists orders_kitchen_queue_idx on public.orders(event_id,kitchen_state,kitchen_requested_at,id);
@@ -1901,7 +1954,7 @@ begin
  perform public.lock_open_order_event(p_order_id);
  select * into target from public.orders where id=p_order_id for update;
  if not found or target.status<>'in_attesa_pagamento' or not exists(select 1 from public.order_claim_devices
-   where order_id=p_order_id and station=p_station and device_hash=encode(extensions.digest(p_device_id,'sha256'),'hex') and expires_at>now())
+   where order_id=p_order_id and station=p_station and device_hash=encode(extensions.digest(p_device_id,'sha256'),'hex') and expires_at>clock_timestamp())
  then raise exception 'claim_lost'; end if;
  has_food:=exists(select 1 from jsonb_array_elements(target.items) i where i->>'category'='cibo');
  -- Preserve an already reserved slot; new reservations follow paid customers waiting.
@@ -2002,6 +2055,8 @@ declare
   next_number integer;
   recovery_hash text;
   stored_mode text;
+  effective_status text;
+  hide_details boolean;
 begin
   if p_preparation_mode is null or p_preparation_mode not in ('immediate','deferred') then raise exception 'invalid_preparation_mode'; end if;
   if p_recovery_token is not null and (p_recovery_token !~ '^[A-Za-z0-9_-]{43}$'
@@ -2017,8 +2072,6 @@ begin
   if p_client_request_id is null then raise exception 'invalid_client_request_id'; end if;
   if p_qr_token is null or length(p_qr_token) not between 32 and 80 then raise exception 'invalid_qr_token'; end if;
 
-  perform public.expire_unpaid_orders();
-
   select * into event_row from public.order_events where is_current for share;
   if not found then raise exception 'no_event'; end if;
   if p_expected_event_id is not null and p_expected_event_id <> event_row.id then raise exception 'event_changed'; end if;
@@ -2032,10 +2085,14 @@ begin
     if existing_order.qr_token_hash is distinct from encode(extensions.digest(p_qr_token, 'sha256'), 'hex') then
       raise exception 'request_id_conflict';
     end if;
+    effective_status := lag_private.effective_order_status(existing_order.id, existing_order.status, existing_order.created_at);
+    hide_details := lag_private.order_personal_data_expired(effective_status, existing_order.delivered_at);
     return jsonb_build_object(
       'event_id', event_row.id, 'event_name', event_row.name,
       'order_id', existing_order.id, 'display_number', existing_order.display_number,
-      'status', existing_order.status, 'alias', existing_order.alias, 'notes', existing_order.notes,
+      'status', effective_status, 'alias', coalesce(case when not hide_details then existing_order.alias end,
+        'Ordine #' || existing_order.display_number),
+      'notes', case when not hide_details then existing_order.notes end,
       'preparation_mode',existing_order.preparation_mode,'kitchen_state',existing_order.kitchen_state,
       'items', existing_order.items, 'total', existing_order.total, 'qr_token', p_qr_token
     );
@@ -2098,7 +2155,7 @@ language plpgsql
 security definer
 set search_path = public
 as $$
-declare order_row public.orders%rowtype; device_hash_value text; active_station text;
+declare order_row public.orders%rowtype; device_hash_value text; active_station text; claimed_at timestamptz;
 begin
   if not exists (select 1 from public.profiles profile where profile.id = auth.uid() and profile.role in ('cassa', 'admin')) then
     raise exception 'not_authorized' using errcode = '42501';
@@ -2109,15 +2166,14 @@ begin
   device_hash_value := encode(extensions.digest(p_device_id, 'sha256'), 'hex');
   select * into order_row from public.orders where id = p_order_id for update;
   if not found or order_row.status <> 'in_attesa_pagamento' then raise exception 'order_not_available'; end if;
-  delete from public.order_claim_devices where order_id=p_order_id and expires_at <= now();
-  if order_row.created_at <= now()-interval '60 minutes' and not exists (
-    select 1 from public.order_claim_devices c where c.order_id=p_order_id and c.expires_at>now()
-  ) then raise exception 'reservation_expired'; end if;
+  claimed_at := clock_timestamp();
+  delete from public.order_claim_devices where order_id=p_order_id and expires_at <= claimed_at;
+  if lag_private.pending_order_expired(order_row.id, order_row.created_at, claimed_at) then raise exception 'reservation_expired'; end if;
   select claims.station into active_station from public.order_claim_devices claims
-    where claims.order_id = p_order_id and claims.expires_at > now() limit 1;
+    where claims.order_id = p_order_id and claims.expires_at > claimed_at limit 1;
   if active_station is not null and active_station <> p_station then raise exception 'order_already_claimed'; end if;
   insert into public.order_claim_devices (order_id, station, device_hash, expires_at)
-    values (p_order_id, p_station, device_hash_value, now() + interval '30 seconds')
+    values (p_order_id, p_station, device_hash_value, claimed_at + interval '30 seconds')
     on conflict (order_id, device_hash) do update
       set station = excluded.station, expires_at = excluded.expires_at;
   perform public.set_order_preparation(p_order_id,p_station,p_device_id,order_row.preparation_mode);
@@ -2125,7 +2181,7 @@ begin
   -- unavailable_items: righe sospese o eliminate dopo l'invio. Solo informazione per la cassa:
   -- l'ordine resta valido e il totale non cambia.
   return (to_jsonb(order_row) - 'qr_token_hash' - 'claimed_token_hash' - 'client_request_id')
-    || jsonb_build_object('claimed_station', p_station, 'claim_expires_at', now() + interval '30 seconds',
+    || jsonb_build_object('claimed_station', p_station, 'claim_expires_at', claimed_at + interval '30 seconds',
       'unavailable_items', coalesce((
         select jsonb_agg(line->>'id') from jsonb_array_elements(order_row.items) line
         where not exists (select 1 from public.menu_items menu
@@ -2155,7 +2211,7 @@ begin
   if found and order_row.status in ('pagato', 'ritiro_parziale', 'consegnato') then raise exception 'already_paid'; end if;
   if not found or order_row.status <> 'in_attesa_pagamento' or not exists (
     select 1 from public.order_claim_devices claims where claims.order_id = p_order_id
-      and claims.station = p_station and claims.device_hash = device_hash_value and claims.expires_at > now()
+      and claims.station = p_station and claims.device_hash = device_hash_value and claims.expires_at > clock_timestamp()
   ) then raise exception 'claim_lost'; end if;
   has_food := order_row.items @> '[{"category":"cibo"}]'::jsonb;
   if has_food then
@@ -2220,17 +2276,15 @@ end;
 $$;
 
 create or replace function public.get_fulfillment_queue(p_station text)
-returns jsonb language plpgsql security definer set search_path = public as $$
+returns jsonb language plpgsql stable security definer set search_path = public as $$
 declare result jsonb;
 begin
   if not public.fulfillment_station_allowed(p_station) then raise exception 'not_authorized' using errcode = '42501'; end if;
-  perform public.promote_kitchen_waiting(id) from public.order_events where is_current and permanently_closed_at is null;
-  perform public.purge_completed_order_personal_data();
-  select coalesce(jsonb_agg(order_payload order by kitchen_started_at nulls last, paid_at, display_number), '[]'::jsonb) into result
+  select coalesce(jsonb_agg(order_payload order by kitchen_started_at nulls last, kitchen_requested_at nulls last, paid_at, display_number), '[]'::jsonb) into result
   from (
     select orders_row.id, orders_row.display_number, orders_row.alias, orders_row.notes,
       orders_row.paid_at, orders_row.status, orders_row.kitchen_state, orders_row.kitchen_started_at,
-      jsonb_agg(jsonb_build_object(
+      orders_row.kitchen_requested_at, jsonb_agg(jsonb_build_object(
         'id', fulfillment.menu_item_id, 'name', fulfillment.name,
         'subcategory', fulfillment.subcategory, 'station', fulfillment.station,
         'quantity', fulfillment.quantity, 'delivered_quantity', fulfillment.delivered_quantity
@@ -2373,7 +2427,7 @@ revoke execute on function public.undo_fulfillment_delivery(uuid, text) from pub
 grant execute on function public.undo_fulfillment_delivery(uuid, text) to authenticated;
 
 create or replace function public.get_public_order_statuses(p_qr_tokens text[])
-returns jsonb language plpgsql security definer set search_path = public as $$
+returns jsonb language plpgsql stable security definer set search_path = public as $$
 declare result jsonb;
 begin
   if p_qr_tokens is null or cardinality(p_qr_tokens) < 1 or cardinality(p_qr_tokens) > 50 then
@@ -2381,10 +2435,8 @@ begin
   end if;
   if exists (select 1 from unnest(p_qr_tokens) token
     where token is null or length(token) not between 32 and 80) then raise exception 'invalid_qr_tokens'; end if;
-  perform public.expire_unpaid_orders();
-  perform public.purge_completed_order_personal_data();
   select coalesce(jsonb_agg(jsonb_build_object(
-    'order_id', orders_row.id, 'status', orders_row.status,
+    'order_id', orders_row.id, 'status', lag_private.effective_order_status(orders_row.id, orders_row.status, orders_row.created_at),
     'preparation_mode',orders_row.preparation_mode,'kitchen_state',orders_row.kitchen_state,
     'progress', coalesce(progress.payload, '[]'::jsonb)
   )), '[]'::jsonb) into result
@@ -2733,12 +2785,16 @@ $$;
 create table if not exists lag_private.staff_operations (
   actor_id uuid not null references auth.users(id) on delete cascade,
   operation_id uuid not null,
-  kind text not null check (kind in ('counter_order', 'delivery', 'menu_save')),
+  kind text not null,
   request_hash bytea not null,
   receipt jsonb,
   created_at timestamptz not null default now(),
   primary key (actor_id, operation_id)
 );
+alter table lag_private.staff_operations drop constraint if exists staff_operations_kind_check;
+alter table lag_private.staff_operations add constraint staff_operations_kind_check
+  check (kind in ('counter_order', 'delivery', 'menu_save', 'kitchen_hold'));
+
 alter table lag_private.staff_operations enable row level security;
 revoke all on lag_private.staff_operations from public, anon, authenticated;
 
@@ -2784,6 +2840,53 @@ revoke execute on function lag_private.finish_staff_operation(uuid, jsonb) from 
 -- The menu wrapper runs as the caller to preserve all menu RLS policies.
 grant execute on function lag_private.begin_staff_operation(text, uuid, jsonb) to authenticated;
 grant execute on function lag_private.finish_staff_operation(uuid, jsonb) to authenticated;
+
+create or replace function public.change_kitchen_hold_once(
+  p_operation_id uuid, p_order_id uuid, p_station text, p_action text
+)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+declare receipt jsonb; target public.orders%rowtype;
+begin
+  if p_action is null or p_action not in ('park', 'resume') then raise exception 'invalid_kitchen_action'; end if;
+  if p_station is null or p_station not in ('cucina', 'primi', 'secondi', 'contorni', 'dolci', 'furgone')
+    or (p_action = 'park' and p_station <> 'cucina') or not public.fulfillment_station_allowed(p_station)
+  then raise exception 'not_authorized' using errcode = '42501'; end if;
+
+  receipt := lag_private.begin_staff_operation('kitchen_hold', p_operation_id,
+    jsonb_build_object('order', p_order_id, 'station', p_station, 'action', p_action));
+  if receipt is not null then return receipt; end if;
+
+  begin
+    perform public.lock_open_order_event(p_order_id);
+    select * into target from public.orders where id = p_order_id for update;
+    if not found or target.status not in ('pagato', 'ritiro_parziale') or not exists (
+      select 1 from public.order_fulfillment_items
+      where order_id = p_order_id and category = 'cibo' and delivered_quantity < quantity
+        and (p_station = 'cucina' or station = p_station)
+    ) then raise exception 'order_not_available'; end if;
+
+    if p_action = 'park' and target.kitchen_state = 'active' then
+      update public.orders set kitchen_state = 'parked', kitchen_started_at = null where id = p_order_id;
+    elsif p_action = 'resume' and target.kitchen_state = 'parked' then
+      update public.orders set kitchen_state = 'waiting', kitchen_requested_at = clock_timestamp(),
+        kitchen_started_at = null where id = p_order_id;
+    else
+      raise exception 'kitchen_state_changed';
+    end if;
+
+    perform public.promote_kitchen_waiting(target.event_id);
+    select kitchen_state into target.kitchen_state from public.orders where id = p_order_id;
+    receipt := jsonb_build_object('ok', true, 'data', jsonb_build_object(
+      'order_id', target.id, 'display_number', target.display_number, 'kitchen_state', target.kitchen_state,
+      'action', p_action));
+  exception when raise_exception then
+    receipt := jsonb_build_object('ok', false, 'error', sqlerrm);
+  end;
+  return lag_private.finish_staff_operation(p_operation_id, receipt);
+end;
+$$;
+revoke execute on function public.change_kitchen_hold_once(uuid, uuid, text, text) from public, anon, authenticated;
+grant execute on function public.change_kitchen_hold_once(uuid, uuid, text, text) to authenticated;
 
 create or replace function public.create_counter_order_once(
   p_operation_id uuid, p_expected_event_id uuid, p_alias text, p_notes text,
@@ -2887,5 +2990,35 @@ revoke execute on function public.save_menu_items_once(uuid, jsonb, jsonb, uuid[
 grant execute on function public.create_counter_order_once(uuid, uuid, text, text, jsonb, text) to authenticated;
 grant execute on function public.deliver_fulfillment_items_once(uuid, uuid, text, jsonb) to authenticated;
 grant execute on function public.save_menu_items_once(uuid, jsonb, jsonb, uuid[]) to authenticated;
+
+-- Separate transactions keep the expiry, privacy and kitchen lock paths independent.
+create or replace function lag_private.promote_current_kitchen_queue()
+returns void language sql set search_path = '' as $$
+  select public.promote_kitchen_waiting(id)
+  from public.order_events where is_current and permanently_closed_at is null;
+$$;
+revoke execute on function lag_private.promote_current_kitchen_queue() from public, anon, authenticated;
+
+create or replace function lag_private.schedule_order_jobs()
+returns boolean language plpgsql set search_path = '' as $$
+begin
+  if to_regprocedure('cron.schedule(text,text,text)') is null then
+    return false;
+  end if;
+  perform cron.schedule('lag-order-expiry', '10 seconds', 'select public.expire_unpaid_orders()');
+  perform cron.schedule('lag-order-privacy', '* * * * *', 'select public.purge_completed_order_personal_data()');
+  perform cron.schedule('lag-kitchen-queue', '10 seconds', 'select lag_private.promote_current_kitchen_queue()');
+  return true;
+end;
+$$;
+revoke execute on function lag_private.schedule_order_jobs() from public, anon, authenticated;
+
+do $$
+begin
+  if not lag_private.schedule_order_jobs() then
+    raise notice 'Order maintenance jobs require pg_cron. Enable it and run select lag_private.schedule_order_jobs() as postgres.';
+  end if;
+end;
+$$;
 
 commit;

@@ -121,6 +121,20 @@ assert.equal(
     .length,
   64,
 );
+await db.query("update orders set notes='Da oscurare prima del job' where id=$1", [first.order_id]);
+await db.exec("begin read only; set role anon");
+const expired = (await rpc("recover_order_history", [key, page[49].order_id]))[0];
+assert.equal(expired.order_id, first.order_id);
+assert.equal(expired.status, "annullato");
+assert.equal(expired.alias, `Ordine #${first.display_number}`);
+assert.equal(expired.notes, null);
+assert.equal(expired.qr_token, first.qr_token);
+await db.exec("reset role; commit");
+assert.equal(
+  (await db.query("select notes from orders where id=$1", [first.order_id])).rows[0].notes,
+  "Da oscurare prima del job",
+);
+console.log("PASS: read-only recovery projects expired status and hides customer details before physical cleanup.");
 await db.exec("set role authenticated");
 await db.query("select set_config('request.jwt.claim.sub',$1,false)", [admin]);
 await rpc("close_order_event", []);

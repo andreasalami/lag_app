@@ -76,12 +76,12 @@ select coalesce(json_agg(v), '[]'::json) from (
       case
         when not exists (select 1 from public.order_fulfillment_items f where f.order_id = o.id and f.category = 'cibo') then o.kitchen_state = 'none'
         when not exists (select 1 from public.order_fulfillment_items f where f.order_id = o.id and f.category = 'cibo' and f.delivered_quantity < f.quantity) then o.kitchen_state = 'done'
-        when o.preparation_mode = 'immediate' then o.kitchen_state in ('waiting', 'active')
-        else o.kitchen_state in ('dormant', 'waiting', 'active') end)
+        when o.preparation_mode = 'immediate' then o.kitchen_state in ('waiting', 'active', 'parked')
+        else o.kitchen_state in ('dormant', 'waiting', 'active', 'parked') end)
   union all
   select 'kitchen_started_at_vs_state', id::text, kitchen_state || ' avvio=' || coalesce(kitchen_started_at::text, '-')
     from o where status in ('pagato', 'ritiro_parziale')
-      and ((kitchen_state = 'active' and kitchen_started_at is null) or (kitchen_state in ('waiting', 'dormant') and kitchen_started_at is not null))
+      and ((kitchen_state = 'active' and kitchen_started_at is null) or (kitchen_state in ('waiting', 'dormant', 'parked') and kitchen_started_at is not null))
   union all
   select 'kitchen_occupied_over_100', e.id::text, public.kitchen_occupied(e.id)::text
     from public.order_events e where public.kitchen_occupied(e.id) > 100
@@ -90,7 +90,7 @@ select coalesce(json_agg(v), '[]'::json) from (
     from o where o.preparation_mode = 'deferred' and not exists (select 1 from jsonb_array_elements(o.items) l where l->>'category' = 'cibo')
   union all
   select 'kitchen_state_on_pending', o.id::text, o.kitchen_state
-    from o where o.status = 'in_attesa_pagamento' and o.kitchen_state in ('active', 'waiting', 'done')
+    from o where o.status = 'in_attesa_pagamento' and o.kitchen_state in ('active', 'waiting', 'parked', 'done')
   union all
   select 'claim_two_stations', order_id::text, string_agg(distinct station, ',')
     from public.order_claim_devices where expires_at > now() group by order_id having count(distinct station) > 1
@@ -151,7 +151,7 @@ export function createDb() {
 
   const rpc = (name, args, options) => sql(`select public.${name}(${args.join(", ")})`, options);
 
-  function start({ maxConnections = 300 } = {}) {
+  function start({ maxConnections = 300, preloadCron = false } = {}) {
     execFileSync(bin("initdb"), ["-D", dataDir, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C"], {
       stdio: "ignore",
       env: pgEnv,
@@ -165,7 +165,8 @@ export function createDb() {
           "-l",
           join(workDir, "postgres.log"),
           "-o",
-          `-k ${workDir} -p ${port} -c listen_addresses='' -c max_connections=${maxConnections}`,
+          `-k ${workDir} -p ${port} -c listen_addresses='' -c max_connections=${maxConnections}` +
+            (preloadCron ? " -c shared_preload_libraries=pg_cron -c cron.use_background_workers=on" : ""),
           "-w",
           "start",
         ],

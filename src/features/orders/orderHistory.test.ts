@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   ORDER_HISTORY_KEY,
   addOrderToHistory,
+  fetchOrderStatusUpdates,
   openEventId,
   ordersForEvent,
   pruneOrderHistory,
@@ -9,6 +10,9 @@ import {
   saveOrderHistory,
   type StoredOrder,
 } from "./orderHistory";
+
+const { rpc } = vi.hoisted(() => ({ rpc: vi.fn() }));
+vi.mock("../../lib/supabaseClient", () => ({ supabase: { rpc } }));
 
 function order(id: string, eventId = "event-1"): StoredOrder {
   return {
@@ -64,6 +68,31 @@ describe("orderHistory", () => {
     expect(ordersForEvent([order("order-1"), order("order-2", "event-2")], "event-2")).toEqual([
       order("order-2", "event-2"),
     ]);
+  });
+
+  it("aggiorna un ordine con ritiro parziale quando la cucina mette da parte il residuo", async () => {
+    const saved = order("order-1");
+    rpc.mockResolvedValueOnce({
+      data: [
+        {
+          order_id: saved.order_id,
+          status: "ritiro_parziale",
+          kitchen_state: "parked",
+          preparation_mode: "immediate",
+          progress: [{ station: "secondi", quantity: 2, delivered: 1 }],
+        },
+      ],
+      error: null,
+    });
+
+    const updates = await fetchOrderStatusUpdates([saved]);
+
+    expect(rpc).toHaveBeenCalledWith("get_public_order_statuses", { p_qr_tokens: [saved.qr_token] });
+    expect(updates.get(saved.order_id)).toMatchObject({
+      status: "ritiro_parziale",
+      kitchen_state: "parked",
+      progress: [{ quantity: 2, delivered: 1 }],
+    });
   });
 
   it("salva lo storico e rimuove la chiave precedente", () => {

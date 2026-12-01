@@ -14,7 +14,7 @@ async function verifyNumberingUpgrade() {
   try {
     const migrations = migrationFiles();
     const isConcurrencyMigration = (file) => file.pathname.includes("20261201113000_concurrent_order_writes");
-    const previous = migrations.filter((file) => !isConcurrencyMigration(file));
+    const previous = migrations.slice(0, migrations.findIndex(isConcurrencyMigration));
     const upgrade = migrations.filter(isConcurrencyMigration);
     assert.equal(upgrade.length, 1);
     await installFiles(connection, previous);

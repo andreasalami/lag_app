@@ -73,6 +73,13 @@ jobs:
           node scripts/security/verify-staff-operation-retries.mjs
           node scripts/security/verify-order-write-concurrency.mjs
 
+      - name: Test order maintenance with PostgreSQL and pg_cron
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-16-cron
+          export LOADTEST_PG_BIN=/usr/lib/postgresql/16/bin
+          node scripts/security/verify-order-maintenance.mjs
+
       - name: Setup Deno
         uses: denoland/setup-deno@v2
         with:

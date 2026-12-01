@@ -84,9 +84,11 @@ await check("deleting a product never blocks expiry, public status and catalog",
   await saveMenu(kitchen, { deleted: [panino] });
   await db.query("update orders set created_at=now()-interval '61 minutes' where id=$1", [order.order_id]);
   assert.equal((await publicStatus()).accepting, true);
-  assert.equal((await orderRow(order.order_id)).status, "annullato");
+  assert.equal((await orderRow(order.order_id)).status, "in_attesa_pagamento");
   await asUser(null, () => rpc("get_ordering_catalog"));
   await asUser(cashier, () => rpc("get_cashier_pending_orders"));
+  assert.equal(await rpc("expire_unpaid_orders"), 1);
+  assert.equal((await orderRow(order.order_id)).status, "annullato");
 });
 
 await check("an order sent before a deletion is still paid, prepared and delivered", async () => {
