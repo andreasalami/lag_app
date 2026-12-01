@@ -126,14 +126,18 @@ async function verifyConcurrentWrites() {
   };
 
   const close = (label) => rpc("close_order_event", [], asCashier, label);
-  const openNext = (limit) =>
-    ok(
+  const openNext = async (limit) => {
+    const next = await ok(
       rpc(
         "create_next_order_event",
         [lit("Prossimo evento"), "now()-interval '1 hour'", "now()+interval '1 hour'", String(limit)],
         asCashier,
       ),
     );
+    assert.equal(next.manual_closed, true);
+    await ok(rpc("set_ordering_paused", ["false"], asCashier));
+    return next;
+  };
 
   try {
     db.start({ maxConnections: 48 });
