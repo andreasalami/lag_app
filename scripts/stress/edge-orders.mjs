@@ -601,7 +601,12 @@ async function checkPublicView() {
   if (read.error) return record("public_statuses_failed", { error: read.error });
   const ids = read.data.map((row) => row.order_id);
   const rows =
-    (await admin_sql(`select coalesce(json_agg(json_build_object('id', o.id, 'status', o.status, 'kitchen', o.kitchen_state, 'progress', coalesce((
+    (await admin_sql(`select coalesce(json_agg(json_build_object('id', o.id,
+      'status', case when o.status = 'in_attesa_pagamento'
+        and o.created_at <= statement_timestamp() - interval '60 minutes'
+        and not exists (select 1 from public.order_claim_devices c where c.order_id = o.id and c.expires_at > statement_timestamp())
+        then 'annullato' else o.status end,
+      'kitchen', o.kitchen_state, 'progress', coalesce((
       select json_agg(json_build_object('station', station, 'quantity', q, 'delivered', d) order by station)
       from (select station, sum(quantity)::integer q, sum(delivered_quantity)::integer d from public.order_fulfillment_items where order_id = o.id group by station) g), '[]'::json))), '[]')
       from public.orders o where o.id = any(${idList(ids)})`)) ?? [];
