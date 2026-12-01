@@ -72,6 +72,8 @@ jobs:
           export LOADTEST_PG_BIN="$(pg_config --bindir)"
           node scripts/security/verify-staff-operation-retries.mjs
           node scripts/security/verify-order-write-concurrency.mjs
+          LOADTEST_SCENARIOS=cancel,expiry,idempotency LOADTEST_ROUNDS=2 node scripts/stress/edge-orders.mjs
+          LOADTEST_SCENARIOS=delete LOADTEST_ROUNDS=2 node scripts/stress/edge-staff.mjs
 
       - name: Test order maintenance with PostgreSQL and pg_cron
         run: |
