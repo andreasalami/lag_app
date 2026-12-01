@@ -69,6 +69,7 @@ jobs:
       - name: Check and test Edge functions
         run: |
           deno check --frozen --config supabase/functions/send-push-broadcast/deno.json supabase/functions/send-push-broadcast/index.ts
+          deno eval --frozen --config supabase/functions/send-push-broadcast/deno.json 'import webpush from "web-push"; if (typeof webpush.generateRequestDetails !== "function") throw new Error("Web Push runtime unavailable");'
           deno check --frozen --config supabase/functions/register-push/deno.json supabase/functions/register-push/index.ts
           deno test --frozen --allow-env --config supabase/functions/submit-order/deno.json supabase/functions/submit-order/index.deno.ts
 
