@@ -17,6 +17,7 @@ export type StoredOrder = SubmittedOrder & {
   saved_at: string;
   progress?: FulfillmentProgress[];
   recovery_enabled?: boolean;
+  recovery_token?: string;
   event_closed_at?: string | null;
 };
 

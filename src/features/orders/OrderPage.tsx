@@ -19,7 +19,7 @@ import {
   pruneOrderHistory,
 } from "./orderHistory";
 import { OrderMenu } from "./OrderMenu";
-import { getOrCreateRecoveryToken, recoveryOrderQr, saveRecoveryToken } from "./orderRecovery";
+import { getOrCreateRecoveryToken, recoveryOrderQr } from "./orderRecovery";
 import { ALLERGENS, cartChangeMessage, orderingReasonMessage, priceFormatter, submitFailure } from "./orderUtils";
 import {
   clearPendingOrder,
@@ -313,6 +313,7 @@ export function OrderPage({ startFresh = false }: { startFresh?: boolean }) {
         ...order,
         alias: order.alias ?? pending.alias,
         recovery_enabled: Boolean(pending.recoveryToken),
+        recovery_token: pending.recoveryToken,
         status: isPublicOrderStatus((data as { status?: unknown }).status)
           ? (data as { status: PublicOrderStatus }).status
           : "in_attesa_pagamento",
@@ -385,7 +386,6 @@ export function OrderPage({ startFresh = false }: { startFresh?: boolean }) {
       ...historyRef.current.filter((order) => !restored.some((item) => item.order_id === order.order_id)),
     ];
     const saved = saveOrderHistory(merged);
-    for (const order of restored) saveRecoveryToken(order.event_id, restoreToken);
     historyRef.current = merged;
     setOrderHistory(merged);
     setSubmittedOrder(restored[0]);
