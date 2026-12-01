@@ -1,29 +1,29 @@
 import { appHref, readStorage, writeStorage } from "../../lib/browser";
 
-const KEY_PREFIX = "lag:recovery:";
+const DEVICE_KEY_PREFIX = "lag:order-recovery:";
+const LEGACY_KEY_PREFIX = "lag:recovery:";
 
 export function validRecoveryToken(token: unknown): token is string {
   return typeof token === "string" && /^[A-Za-z0-9_-]{43}$/.test(token);
 }
 
-export function readRecoveryToken(eventId: string): string | null {
-  const token = readStorage(KEY_PREFIX + eventId);
-  return validRecoveryToken(token) ? token : null;
-}
-
-export function saveRecoveryToken(eventId: string, token: string) {
-  return validRecoveryToken(token) && writeStorage(KEY_PREFIX + eventId, token);
+export function recoveryTokenForOrder(order: { event_id: string; recovery_token?: string }): string | null {
+  if (validRecoveryToken(order.recovery_token)) return order.recovery_token;
+  const legacyToken = readStorage(LEGACY_KEY_PREFIX + order.event_id);
+  return validRecoveryToken(legacyToken) ? legacyToken : null;
 }
 
 export function getOrCreateRecoveryToken(eventId: string): string {
-  const existing = readRecoveryToken(eventId);
-  if (existing) return existing;
+  // La chiave precedente poteva provenire da una scheda di recupero importata.
+  const key = DEVICE_KEY_PREFIX + eventId;
+  const existing = readStorage(key);
+  if (validRecoveryToken(existing)) return existing;
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   const token = btoa(String.fromCharCode(...bytes))
     .replace(/\+/g, "-")
     .replace(/\//g, "_")
     .replace(/=+$/, "");
-  if (!saveRecoveryToken(eventId, token)) throw new Error("recovery_storage_unavailable");
+  if (!writeStorage(key, token)) throw new Error("recovery_storage_unavailable");
   return token;
 }
 

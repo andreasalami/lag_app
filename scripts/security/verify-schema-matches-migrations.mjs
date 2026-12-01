@@ -27,32 +27,35 @@ const normalize = (body) =>
     .trim();
 
 const PROBES = {
-  functions: `select p.proname||'('||pg_get_function_identity_arguments(p.oid)||') secdef='
+  functions: `select n.nspname||'.'||p.proname||'('||pg_get_function_identity_arguments(p.oid)||') secdef='
       ||p.prosecdef::text||' volatility='||p.provolatile::text||' >> '||coalesce(p.prosrc,'') as item
-    from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public'`,
-  columns: `select table_name||'.'||column_name||' '||data_type||' nullable='||is_nullable
+    from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname in ('public', 'lag_private')`,
+  columns: `select table_schema||'.'||table_name||'.'||column_name||' '||data_type||' nullable='||is_nullable
       ||' default='||coalesce(column_default,'-') as item
-    from information_schema.columns where table_schema = 'public'`,
+    from information_schema.columns where table_schema in ('public', 'lag_private')`,
   constraints: `select conrelid::regclass::text||' | '||conname||' | '||pg_get_constraintdef(oid) as item
-    from pg_constraint where connamespace = 'public'::regnamespace`,
-  indexes: `select indexname||' | '||indexdef as item from pg_indexes where schemaname = 'public'`,
+    from pg_constraint where connamespace in ('public'::regnamespace, 'lag_private'::regnamespace)`,
+  indexes: `select indexname||' | '||indexdef as item from pg_indexes where schemaname in ('public', 'lag_private')`,
   policies: `select tablename||' | '||policyname||' | '||cmd||' | using '||coalesce(qual,'-')
       ||' | check '||coalesce(with_check,'-') as item
-    from pg_policies where schemaname = 'public'`,
-  rowLevelSecurity: `select c.relname||' rls='||c.relrowsecurity::text as item
+    from pg_policies where schemaname in ('public', 'lag_private')`,
+  rowLevelSecurity: `select n.nspname||'.'||c.relname||' rls='||c.relrowsecurity::text as item
     from pg_class c join pg_namespace n on n.oid = c.relnamespace
-    where n.nspname = 'public' and c.relkind = 'r'`,
-  functionGrants: `select p.proname||'('||pg_get_function_identity_arguments(p.oid)||') '||grantee.role
+    where n.nspname in ('public', 'lag_private') and c.relkind = 'r'`,
+  functionGrants: `select n.nspname||'.'||p.proname||'('||pg_get_function_identity_arguments(p.oid)||') '||grantee.role
       ||' execute='||has_function_privilege(grantee.role, p.oid, 'EXECUTE')::text as item
     from pg_proc p join pg_namespace n on n.oid = p.pronamespace
     cross join (values ('anon'),('authenticated')) grantee(role)
-    where n.nspname = 'public'`,
-  tableGrants: `select c.relname||' '||grantee.role||' '||privilege.name||'='
+    where n.nspname in ('public', 'lag_private')`,
+  tableGrants: `select n.nspname||'.'||c.relname||' '||grantee.role||' '||privilege.name||'='
       ||has_table_privilege(grantee.role, c.oid, privilege.name)::text as item
     from pg_class c join pg_namespace n on n.oid = c.relnamespace
     cross join (values ('anon'),('authenticated')) grantee(role)
     cross join (values ('SELECT'),('INSERT'),('UPDATE'),('DELETE')) privilege(name)
-    where n.nspname = 'public' and c.relkind = 'r'`,
+    where n.nspname in ('public', 'lag_private') and c.relkind = 'r'`,
+  schemaGrants: `select n.nspname||' '||grantee.role||' usage='||has_schema_privilege(grantee.role, n.oid, 'USAGE')::text as item
+    from pg_namespace n cross join (values ('anon'),('authenticated')) grantee(role)
+    where n.nspname in ('public', 'lag_private')`,
   realtime: `select c.relname as item
     from pg_publication_rel r join pg_class c on c.oid = r.prrelid`,
 };
@@ -70,7 +73,9 @@ async function snapshot(db) {
 // function was defined up to three times and only the last one was live. Keeping
 // it to one definition per function is what makes the file readable at all.
 const schemaText = readFileSync(schemaFile, "utf8");
-const defined = [...schemaText.matchAll(/^create or replace function public\.([a-z_]+)\s*\(/gm)].map((m) => m[1]);
+const defined = [...schemaText.matchAll(/^create or replace function (?:public|lag_private)\.([a-z_]+)\s*\(/gm)].map(
+  (m) => m[1],
+);
 const repeated = [...new Set(defined.filter((name, i) => defined.indexOf(name) !== i))];
 assert.deepEqual(repeated, [], `schema.sql defines the same function more than once: ${repeated.join(", ")}`);
 

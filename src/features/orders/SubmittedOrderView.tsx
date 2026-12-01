@@ -6,7 +6,7 @@ import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import { appHref } from "../../lib/browser";
 import { cartItemCount, lineTotal } from "./cart";
 import { ORDER_STATUS_LABELS, orderStatusClassName, type PublicOrderStatus, type StoredOrder } from "./orderHistory";
-import { readRecoveryToken } from "./orderRecovery";
+import { recoveryTokenForOrder } from "./orderRecovery";
 import { downloadOrderPdf, priceFormatter } from "./orderUtils";
 import { PreparationStatus } from "./PreparationChoice";
 import { RecoveryCard } from "./RecoveryCard";
@@ -95,7 +95,7 @@ export function SubmittedOrderView({
     }
   }
 
-  const recoveryToken = readRecoveryToken(order.event_id);
+  const recoveryToken = recoveryTokenForOrder(order);
   if (showRecovery && recoveryToken) {
     return <RecoveryCard token={recoveryToken} eventName={order.event_name} onBack={() => setShowRecovery(false)} />;
   }

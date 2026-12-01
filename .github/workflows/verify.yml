@@ -59,6 +59,19 @@ jobs:
           node scripts/security/verify-partial-pickup.mjs
           node scripts/security/verify-roles.mjs
           node scripts/security/verify-tournament-saves.mjs
+          node scripts/security/verify-live-menu.mjs
+          node scripts/security/verify-staff-operation-retries.mjs --embedded
+          node scripts/security/verify-order-write-concurrency.mjs --embedded
+
+      - name: Test concurrent order writes on PostgreSQL
+        run: |
+          if ! command -v pg_config >/dev/null || ! test -x "$(pg_config --bindir)/initdb"; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql
+          fi
+          export LOADTEST_PG_BIN="$(pg_config --bindir)"
+          node scripts/security/verify-staff-operation-retries.mjs
+          node scripts/security/verify-order-write-concurrency.mjs
 
       - name: Setup Deno
         uses: denoland/setup-deno@v2
@@ -68,6 +81,7 @@ jobs:
       - name: Check and test Edge functions
         run: |
           deno check --frozen --config supabase/functions/send-push-broadcast/deno.json supabase/functions/send-push-broadcast/index.ts
+          deno eval --frozen --config supabase/functions/send-push-broadcast/deno.json 'import webpush from "web-push"; if (typeof webpush.generateRequestDetails !== "function") throw new Error("Web Push runtime unavailable");'
           deno check --frozen --config supabase/functions/register-push/deno.json supabase/functions/register-push/index.ts
           deno test --frozen --allow-env --config supabase/functions/submit-order/deno.json supabase/functions/submit-order/index.deno.ts
 

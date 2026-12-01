@@ -30,7 +30,9 @@ export function RestoreHistoryScreen({
         const response = await supabase.rpc("recover_order_history", { p_token: token, p_before: cursor });
         if (response.error) throw new Error("restore_failed");
         const page = response.data as Array<StoredOrder & { created_at: string }>;
-        for (const order of page) restored.push({ ...order, saved_at: order.created_at, recovery_enabled: true });
+        for (const order of page) {
+          restored.push({ ...order, saved_at: order.created_at, recovery_enabled: true, recovery_token: token });
+        }
         if (page.length < 50) break;
         cursor = page[page.length - 1].order_id;
       }

@@ -1,5 +1,6 @@
 // @deno-types="npm:@types/web-push@3.6.4"
 import webpush from "web-push";
+import { isJsonObject, readJsonBody } from "../_shared/jsonBody.ts";
 import { validPushEndpoint, validPushKeys } from "../_shared/pushValidation.ts";
 import { createClient } from "@supabase/supabase-js";
 
@@ -88,14 +89,15 @@ Deno.serve(async (request) => {
     .select("role")
     .eq("id", authData.user.id)
     .single();
-  if (profileError || !profile) return json(request, { error: "not_authorized" }, 403);
+  if (profileError || (profile?.role !== "admin" && profile?.role !== "tournament_manager"))
+    return json(request, { error: "not_authorized" }, 403);
 
-  let body: { kind?: unknown; title?: unknown; message?: unknown; broadcast_id?: unknown };
-  try {
-    body = await request.json();
-  } catch {
-    return json(request, { error: "invalid_payload" }, 400);
-  }
+  const parsed = await readJsonBody(request, 4096);
+  if ("status" in parsed)
+    return json(request, { error: parsed.status === 413 ? "invalid_body_size" : "invalid_payload" }, parsed.status);
+  const body = parsed.value;
+  if (!isJsonObject(body)) return json(request, { error: "invalid_payload" }, 400);
+
   const broadcastId = typeof body.broadcast_id === "string" ? body.broadcast_id : "";
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(broadcastId))
     return json(request, { error: "invalid_broadcast_id" }, 400);
@@ -111,8 +113,6 @@ Deno.serve(async (request) => {
   ) {
     return json(request, { error: "invalid_payload" }, 400);
   }
-  if (profile.role !== "admin" && profile.role !== "tournament_manager")
-    return json(request, { error: "not_authorized" }, 403);
 
   const { data: job, error: jobError } = await serviceClient.rpc("claim_push_broadcast", {
     p_id: broadcastId,
