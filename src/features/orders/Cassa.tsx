@@ -98,7 +98,11 @@ export function Cassa() {
     void refetchOrders();
     const channel = supabase
       .channel("orders-register")
-      .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, () => void refetchOrders())
+      .on(
+        "postgres_changes",
+        { event: "UPDATE", schema: "public", table: "cashier_queue_signal" },
+        () => void refetchOrders(),
+      )
       .subscribe();
     let stopped = false;
     let claimsBusy = false;

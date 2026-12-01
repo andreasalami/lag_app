@@ -42,6 +42,37 @@ await db.exec("insert into push_broadcasts(kind,title,message) values ('tourname
 assert.equal((await asUser(staff, () => db.query("select id from push_broadcasts"))).rows.length, 0);
 console.log("PASS: staff no longer reads the push history.");
 
+const revision = async () => (await db.query("select revision from cashier_queue_signal")).rows[0]?.revision;
+await db.exec(
+  "update order_events set manual_closed=false, opens_at=now()-interval '1 hour', closes_at=now()+interval '1 hour'",
+);
+const revisionBefore = Number(await asUser(cashier, revision));
+assert.equal(await asUser(staff, revision), undefined);
+assert.equal(await asUser(kitchen, revision), undefined);
+assert.equal(await asUser(bar, revision), undefined);
+await assert.rejects(asUser(null, revision), /permission denied/);
+const pending = await rpc("submit_public_order", [
+  "Ordine test",
+  "Nota operativa",
+  JSON.stringify([{ id: sandwich, qty: 1 }]),
+  crypto.randomUUID(),
+  crypto.randomUUID(),
+]);
+assert.equal(Number(await asUser(cashier, revision)), revisionBefore + 1);
+assert.deepEqual((await asUser(cashier, () => db.query("select id from orders"))).rows, []);
+const queue = await asUser(cashier, () => rpc("get_cashier_pending_orders"));
+assert.equal(queue[0].id, pending.order_id);
+assert.equal(queue[0].notes, undefined);
+assert.equal(queue[0].qr_token_hash, undefined);
+const device = crypto.randomUUID();
+const pay = (name) => asUser(cashier, () => rpc(name, [pending.order_id, "cassa_1", device]));
+await pay("claim_order_for_station");
+assert.equal(Number(await asUser(cashier, revision)), revisionBefore + 1);
+await pay("pay_order_for_station");
+assert.equal(Number(await asUser(cashier, revision)), revisionBefore + 2);
+assert.deepEqual(await asUser(cashier, () => rpc("get_cashier_pending_orders")), []);
+console.log("PASS: the cashier sees a queue signal and the filtered queue, with no access to full order rows.");
+
 await assert.rejects(
   asUser(staff, () => rpc("close_order_event")),
   /not_authorized/,
