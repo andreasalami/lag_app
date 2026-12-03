@@ -42,8 +42,8 @@ export function Home() {
       </section>
 
       <EventbriteTickets />
-      <Program />
       <Menu />
+      <Program />
       <InstagramLink />
       <TournamentPreview />
 

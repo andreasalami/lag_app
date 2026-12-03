@@ -61,11 +61,11 @@ export function Navbar() {
               Biglietti
             </a>
           )}
-          <a href="#programma" className="hover:text-(--text-primary)">
-            Programma
-          </a>
           <a href="#menu" className="hover:text-(--text-primary)">
             Menu
+          </a>
+          <a href="#programma" className="hover:text-(--text-primary)">
+            Programma
           </a>
           <a href="#tornei" className="hover:text-(--text-primary)">
             Torneo
