@@ -119,7 +119,7 @@ const asService = { as: "service_role" };
 const FOOD = ["primo", "secondo", "contorno", "dolce", "furgone"];
 const BAR = ["birra", "drink", "vino", "acqua"];
 const KITCHEN_STATIONS = new Set(["primi", "secondi", "contorni", "dolci", "furgone"]);
-const userFor = (station) => (KITCHEN_STATIONS.has(station) ? asCook : asBar);
+const userFor = (station) => (station === "cucina" || KITCHEN_STATIONS.has(station) ? asCook : asBar);
 
 // [categoria, sottosezione, nome, prezzo, scorta iniziale (null = illimitata)]. Prezzi con
 // centesimi: i totali devono restare esatti. "lusso" serve solo ai test di totale enorme.
@@ -258,7 +258,10 @@ function checkCallErrors() {
     if (entry.ok) continue;
     if (entry.code === "40P01") record("deadlock", { op: entry.op, message: entry.message });
     else if (!entry.probe && !documented.test(entry.message) && !entry.allow?.test(entry.message))
-      record(`unexpected_error ${entry.op} [${entry.code}] ${entry.message.slice(0, 70)}`, { op: entry.op });
+      record(`unexpected_error ${entry.op} [${entry.code}] ${entry.message.slice(0, 70)}`, {
+        op: entry.op,
+        station: entry.station,
+      });
   }
 }
 
@@ -373,9 +376,9 @@ const cashierList = () => call("cashier_list", rpc("get_cashier_pending_orders",
 const claimsList = () => call("claims_list", rpc("get_cashier_claims", [], asCassa));
 const kitchenQueue = () => call("kitchen_queue", rpc("get_fulfillment_queue", [lit("cucina")], asCook));
 const stationState = (station) =>
-  call("fulfillment_state", rpc("get_fulfillment_station_state", [lit(station)], userFor(station)));
+  call("fulfillment_state", rpc("get_fulfillment_station_state", [lit(station)], userFor(station)), { station });
 const stationAvailability = (area) =>
-  call("fulfillment_availability", rpc("get_fulfillment_availability", [lit(area)], userFor(area)));
+  call("fulfillment_availability", rpc("get_fulfillment_availability", [lit(area)], userFor(area)), { station: area });
 const expireReservations = () => call("expiry_worker", rpc("expire_unpaid_orders", []));
 const publicStatuses = (tokens) =>
   call("public_statuses", rpc("get_public_order_statuses", [`array[${tokens.map(lit).join(",")}]::text[]`], asPublic));
