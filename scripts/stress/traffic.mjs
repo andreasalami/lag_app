@@ -446,18 +446,26 @@ async function runScenario(name) {
   }
 
   // ---------- Staff: stessi intervalli e stesse chiamate dell'app ----------
-  function subscribe(device, channelName, tables, onEvent) {
+  function subscribe(device, channelName, tables, onEvent, onState = () => {}) {
     if (SKIP_EXTERNAL) return;
     device.client ??= createClient(BASE, PUBLIC_KEY, {
       accessToken: async () => device.token,
       auth: { persistSession: false, autoRefreshToken: false },
     });
-    (device.subscriptions ??= []).push({ channelName, tables, onEvent });
-    openChannel(device, channelName, tables, onEvent);
+    (device.subscriptions ??= []).push({ channelName, tables, onEvent, onState });
+    openChannel(device, channelName, tables, onEvent, onState);
   }
 
-  function openChannel(device, channelName, tables, onEvent) {
-    let channel = device.client.channel(channelName);
+  function openChannel(device, channelName, tables, onEvent, onState) {
+    const broadcast = channelName.startsWith("lag:fulfillment:");
+    let channel = device.client.channel(channelName, broadcast ? { config: { private: true } } : undefined);
+    if (broadcast) {
+      channel = channel.on("broadcast", { event: "queue_changed" }, (payload) => {
+        realtime.messages += 1;
+        egressBytes += JSON.stringify(payload).length + 100;
+        if (running) void onEvent();
+      });
+    }
     for (const table of tables) {
       channel = channel.on("postgres_changes", { event: "*", schema: "public", table }, (payload) => {
         realtime.messages += 1;
@@ -469,6 +477,7 @@ async function runScenario(name) {
     }
     const started = performance.now();
     channel.subscribe((status) => {
+      onState(status === "SUBSCRIBED");
       if (status === "SUBSCRIBED") {
         realtime.subscribed += 1;
         realtime.subscribeMs.push(performance.now() - started);
@@ -481,15 +490,39 @@ async function runScenario(name) {
 
   function startFulfillment(device, peers, index) {
     let queue = [];
+    let connected = false;
+    let dirty = true;
+    let reading = false;
+    let lastRead = -Infinity;
     const refetch = async () => {
-      const response = await rpc("staff", "get_fulfillment_queue", { p_station: device.station }, device.token);
-      if (response.ok) queue = response.json() ?? [];
-      if (device.station !== "cucina") {
-        await rpc("staff", "get_recent_fulfillment_deliveries", { p_station: device.station }, device.token);
+      if (reading || performance.now() - lastRead < 8000 * TIME_SCALE) return;
+      lastRead = performance.now();
+      reading = true;
+      dirty = false;
+      try {
+        const response = await rpc(
+          "staff",
+          "get_fulfillment_station_state",
+          { p_station: device.station },
+          device.token,
+        );
+        if (response.ok) queue = response.json()?.orders ?? [];
+        else dirty = true;
+      } finally {
+        reading = false;
       }
     };
-    every(15, refetch);
-    subscribe(device, `fulfillment-${device.station}-${index}`, ["orders", "order_fulfillment_items"], refetch);
+    const notify = () => {
+      dirty = true;
+      return refetch();
+    };
+    every(8, () => {
+      if (dirty || !connected || performance.now() - lastRead >= 48_000 * TIME_SCALE) return refetch();
+    });
+    subscribe(device, `lag:fulfillment:${device.station}`, [], notify, (state) => {
+      connected = state;
+      if (state && running) void notify();
+    });
     if (device.station === "cucina") return; // In cucina si guarda la coda: si ritira alle postazioni.
     every(8, async () => {
       // Più dispositivi sulla stessa postazione servono clienti diversi, come al banco.
@@ -507,7 +540,7 @@ async function runScenario(name) {
         ["order_not_available", "invalid_delivery", "kitchen_not_active"],
       );
       if (response.ok) totals.delivered += 1;
-      await refetch();
+      await notify();
     });
   }
 
@@ -525,7 +558,7 @@ async function runScenario(name) {
     };
     every(30, refetch);
     every(10, () => rpc("staff", "get_cashier_claims", {}, device.token));
-    subscribe(device, `orders-register-${device.station}`, ["orders"], refetch);
+    subscribe(device, `orders-register-${device.station}`, ["cashier_queue_signal"], refetch);
     every(2, async () => {
       if (busy) return;
       const target = queue.find((order) => !taken.has(order.id)); // Ogni cassa serve il cliente che ha davanti.
@@ -713,7 +746,7 @@ update public.menu_items set available_portions = 100000, stock_capacity = 10000
             if (!device.client) continue;
             void device.client.removeAllChannels().then(() => {
               for (const sub of device.subscriptions) {
-                openChannel(device, sub.channelName, sub.tables, sub.onEvent);
+                openChannel(device, sub.channelName, sub.tables, sub.onEvent, sub.onState);
               }
             });
           }

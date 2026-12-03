@@ -60,6 +60,7 @@ jobs:
           node scripts/security/verify-roles.mjs
           node scripts/security/verify-tournament-saves.mjs
           node scripts/security/verify-live-menu.mjs
+          node scripts/security/verify-fulfillment-realtime.mjs
           node scripts/security/verify-staff-operation-retries.mjs --embedded
           node scripts/security/verify-order-write-concurrency.mjs --embedded
 
@@ -74,6 +75,7 @@ jobs:
           node scripts/security/verify-order-write-concurrency.mjs
           LOADTEST_SCENARIOS=cancel,expiry,idempotency LOADTEST_ROUNDS=2 node scripts/stress/edge-orders.mjs
           LOADTEST_SCENARIOS=delete LOADTEST_ROUNDS=2 node scripts/stress/edge-staff.mjs
+          LOADTEST_SCENARIOS=mass LOADTEST_ROUNDS=3 node scripts/stress/edge-orders.mjs
 
       - name: Test order maintenance with PostgreSQL and pg_cron
         run: |

@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { StaffPanel } from "../../components/ui/StaffPanel";
 import { pollWhileVisible } from "../../lib/browser";
 import { supabase } from "../../lib/supabaseClient";
-import { fetchCommitments, type Commitment } from "../menu/menuAvailability";
 import { MENU_SECTIONS, type MenuCategory } from "../menu/menuSections";
 import { SuspendButton } from "../menu/SuspendButton";
 
@@ -12,6 +11,8 @@ type Dish = {
   name: string;
   available_portions: number | null;
   suspended: boolean;
+  paid_portions: number;
+  unpaid_portions: number;
 };
 
 const AREA: Record<"cucina" | "bar", { category: MenuCategory; title: string }> = {
@@ -28,26 +29,26 @@ const AREA: Record<"cucina" | "bar", { category: MenuCategory; title: string }> 
 export function DishesPanel({ area }: { area: "cucina" | "bar" }) {
   const { category, title } = AREA[area];
   const [dishes, setDishes] = useState<Dish[] | null>(null);
-  const [commitments, setCommitments] = useState<Map<string, Commitment> | null>(null);
   const [error, setError] = useState(false);
+  const reading = useRef(false);
 
   const refresh = useCallback(async () => {
-    const [menu, counts] = await Promise.all([
-      supabase
-        .from("menu_items")
-        .select("id, subcategory, name, available_portions, suspended")
-        .eq("category", category)
-        .order("name"),
-      fetchCommitments(),
-    ]);
-    setError(Boolean(menu.error) || counts === null);
-    if (!menu.error) setDishes(menu.data as Dish[]);
-    if (counts) setCommitments(counts);
-  }, [category]);
+    if (reading.current) return;
+    reading.current = true;
+    try {
+      const result = await supabase.rpc("get_fulfillment_availability", { p_area: area });
+      setError(Boolean(result.error) || !result.data);
+      if (!result.error && result.data) setDishes(result.data as Dish[]);
+    } catch {
+      setError(true);
+    } finally {
+      reading.current = false;
+    }
+  }, [area]);
 
   useEffect(() => {
     void refresh();
-    return pollWhileVisible(() => void refresh(), 15_000);
+    return pollWhileVisible(() => void refresh(), 30_000);
   }, [refresh]);
 
   const suspendedCount = dishes?.filter((dish) => dish.suspended).length ?? 0;
@@ -80,7 +81,6 @@ export function DishesPanel({ area }: { area: "cucina" | "bar" }) {
             </h3>
             <ul className="flex flex-col gap-3">
               {sectionDishes.map((dish) => {
-                const commitment = commitments?.get(dish.id);
                 return (
                   <li key={dish.id} className="flex flex-wrap items-center justify-between gap-3">
                     <div className="min-w-0">
@@ -89,8 +89,8 @@ export function DishesPanel({ area }: { area: "cucina" | "bar" }) {
                         {dish.suspended ? " · sospeso" : ""}
                       </strong>
                       <span className="block text-xs text-(--text-secondary)">
-                        Da preparare: {commitment?.paid_portions ?? 0}
-                        {commitment?.unpaid_portions ? ` · in ordini non pagati: ${commitment.unpaid_portions}` : ""}
+                        Da preparare: {dish.paid_portions}
+                        {dish.unpaid_portions ? ` · in ordini non pagati: ${dish.unpaid_portions}` : ""}
                         {dish.available_portions !== null ? ` · scorta: ${dish.available_portions}` : ""}
                       </span>
                     </div>

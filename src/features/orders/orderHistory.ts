@@ -134,6 +134,15 @@ type StatusUpdate = Pick<StoredOrder, "status" | "progress"> &
 
 const KITCHEN_STATES = new Set<KitchenState>(["none", "reserved", "dormant", "waiting", "active", "parked", "done"]);
 
+export function ordersToPoll(orders: StoredOrder[], viewedOrderId: string | undefined) {
+  return orders.filter(
+    (order) =>
+      !order.event_closed_at &&
+      order.status !== "annullato" &&
+      (order.status !== "consegnato" || order.order_id === viewedOrderId),
+  );
+}
+
 /** Chiede al server lo stato aggiornato degli ordini, a lotti di 50 token QR. */
 export async function fetchOrderStatusUpdates(orders: StoredOrder[]) {
   const updates = new Map<string, StatusUpdate>();
@@ -173,10 +182,35 @@ export async function fetchOrderStatusUpdates(orders: StoredOrder[]) {
 }
 
 export function applyStatusUpdates(orders: StoredOrder[], updates: Map<string, StatusUpdate>) {
-  return orders.map((order) => {
+  let changed = false;
+  const next = orders.map((order) => {
     const update = updates.get(order.order_id);
-    return update ? { ...order, ...update } : order;
+    if (!update) return order;
+    const progress = update.progress;
+    const previous = order.progress;
+    const sameProgress =
+      progress === previous ||
+      (progress &&
+        previous &&
+        progress.length === previous.length &&
+        progress.every(
+          (row, i) =>
+            row.station === previous[i].station &&
+            row.quantity === previous[i].quantity &&
+            row.delivered === previous[i].delivered,
+        ));
+    if (
+      order.status === update.status &&
+      sameProgress &&
+      (update.kitchen_state === undefined || order.kitchen_state === update.kitchen_state) &&
+      (update.preparation_mode === undefined || order.preparation_mode === update.preparation_mode)
+    )
+      return order;
+
+    changed = true;
+    return { ...order, ...update };
   });
+  return changed ? next : orders;
 }
 
 export async function syncOrderHistoryStatuses(orders: StoredOrder[]) {

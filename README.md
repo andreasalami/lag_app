@@ -301,10 +301,16 @@ Il menu si modifica anche nel mezzo del servizio, senza danneggiare gli ordini.
 - Il report permanente non duplica il dettaglio ordini: conserva solo
   riepilogo e aggregati prodotto; il CSV viene ricostruito dalle righe già
   anonimizzate quando viene riscaricato.
-- Le connessioni realtime sono limitate ai dispositivi della cassa. Cucina e bar
-  aggiornano la coda ogni 8 secondi: senza permessi di lettura diretta sugli ordini il
-  realtime non consegnava loro nessun evento. I telefoni del pubblico effettuano solo
-  le letture indispensabili.
+- Cucina e bar ricevono segnali privati di aggiornamento per postazione. Una sola
+  RPC restituisce la coda e le consegne recenti. Con Realtime attivo, la coda si
+  riallinea comunque ogni 48 secondi. Se la connessione cade, la coda torna a
+  controllare ogni 8 secondi. La cassa continua a usare il segnale di revisione.
+  I client raggruppano i segnali ravvicinati e sospendono il canale della coda
+  quando la schermata è nascosta.
+- Il catalogo pubblico viene riusato per un massimo di 10 secondi nella stessa
+  scheda. Il checkout verifica prezzi e scorte sul database. I telefoni
+  aggiornano periodicamente gli ordini ancora aperti e l’ordine ritirato
+  mentre lo stanno visualizzando.
 - Non inserire mai chiavi `service_role`, password o altri segreti nei file
    `VITE_*`, in `.env.local`, nel repository o nel bundle frontend.
 - `supabase/schema.sql` descrive lo stato finale (una definizione per funzione,
@@ -328,6 +334,10 @@ Il menu si modifica anche nel mezzo del servizio, senza danneggiare gli ordini.
 - Dalla vista generale della cucina, lo staff può mettere da parte un ordine
   pagato per liberare un posto. Quando il cliente torna, lo staff apre l’ordine
   con il QR originale o con il numero e rimette in coda il cibo residuo.
+- Applica `20261203100000_fulfillment_realtime` prima del nuovo frontend.
+  Su Supabase, verifica la ricezione su due postazioni di prova e il recupero
+  della coda dopo una disconnessione. I segnali sono privati e contengono
+  soltanto una richiesta di aggiornamento.
 
 ## Limiti noti
 

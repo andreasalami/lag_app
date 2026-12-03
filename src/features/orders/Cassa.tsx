@@ -5,6 +5,8 @@ import { Notice } from "../../components/ui/Notice";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import { StaffPageHeading, StaffPanel } from "../../components/ui/StaffPanel";
 import { pollWhileVisible, readStorage, writeStorage } from "../../lib/browser";
+import { CASHIER_QUEUE_TIMING, watchVisibleQueue } from "./queueRefresh";
+import { subscribeQueueChannel } from "./queueChannel";
 import { supabase } from "../../lib/supabaseClient";
 import { useSupabaseRows } from "../../lib/useSupabaseRows";
 import { isStaffOperationResult } from "../../lib/staffOperationStore";
@@ -106,6 +108,7 @@ export function Cassa() {
     if (error) setMessage("Elenco ordini non disponibile. Riprova.");
     else setPendingOrders((data ?? []) as PendingOrder[]);
     setOrdersLoading(false);
+    return !error;
   }, []);
 
   useEffect(() => {
@@ -117,15 +120,21 @@ export function Cassa() {
   }, []);
 
   useEffect(() => {
-    void refetchOrders();
-    const channel = supabase
-      .channel("orders-register")
-      .on(
-        "postgres_changes",
-        { event: "UPDATE", schema: "public", table: "cashier_queue_signal" },
-        () => void refetchOrders(),
-      )
-      .subscribe();
+    const stopQueue = watchVisibleQueue(
+      refetchOrders,
+      (notify, setConnected) =>
+        subscribeQueueChannel(
+          "orders-register",
+          (channel) =>
+            channel.on(
+              "postgres_changes",
+              { event: "UPDATE", schema: "public", table: "cashier_queue_signal" },
+              notify,
+            ),
+          setConnected,
+        ),
+      CASHIER_QUEUE_TIMING,
+    );
     let stopped = false;
     let claimsBusy = false;
     const refreshClaims = async () => {
@@ -150,13 +159,11 @@ export function Cassa() {
       );
     };
     const stopClaims = pollWhileVisible(() => void refreshClaims(), 10_000);
-    const stopQueue = pollWhileVisible(() => void refetchOrders(), 30_000);
     return () => {
       stopped = true;
       queueRequestRef.current += 1;
       stopClaims();
       stopQueue();
-      void supabase.removeChannel(channel);
     };
   }, [refetchOrders]);
 

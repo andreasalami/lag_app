@@ -24,7 +24,9 @@ import { DishesPanel } from "./DishesPanel";
 import { kitchenMessage } from "./PreparationChoice";
 import type { KitchenState } from "./types";
 import { isPickupSelectionValid, remainingToPickUp } from "./pickupQuantities";
-import { appHref, pollWhileVisible, readStorage, writeStorage } from "../../lib/browser";
+import { appHref, readStorage, writeStorage } from "../../lib/browser";
+import { FULFILLMENT_QUEUE_TIMING, watchVisibleQueue } from "./queueRefresh";
+import { subscribeQueueChannel } from "./queueChannel";
 
 type FulfillmentItem = {
   id: string;
@@ -132,14 +134,14 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
     if (!station) return;
     const requestId = ++queueRequestId.current;
     setLoading(true);
-    const { data, error } = await supabase.rpc("get_fulfillment_queue", { p_station: station });
+    const { data, error } = await supabase.rpc("get_fulfillment_station_state", { p_station: station });
     if (requestId !== queueRequestId.current) return;
     setLoading(false);
-    if (error) {
+    if (error || !data) {
       setMessage("Coda non disponibile. Controlla la connessione e riprova.");
-      return;
+      return false;
     }
-    const next = (data ?? []) as FulfillmentOrder[];
+    const { orders: next, recent: deliveries } = data as { orders: FulfillmentOrder[]; recent: RecentDelivery[] };
     if (station === "cucina") {
       const nextIds = new Set(next.map((order) => order.id));
       if (
@@ -162,24 +164,24 @@ export function Fulfillment({ area }: { area: "cucina" | "bar" }) {
             : null))
         : null,
     );
-    if (station !== "cucina") {
-      const result = await supabase.rpc("get_recent_fulfillment_deliveries", { p_station: station });
-      if (requestId !== queueRequestId.current) return;
-      if (!result.error) setRecent((result.data ?? []) as RecentDelivery[]);
-    } else {
-      setRecent([]);
-    }
+    setRecent(deliveries);
   }, [soundEnabled, station]);
 
-  // Solo polling: cucina e bar non hanno permessi di lettura diretta su ordini e righe di
-  // evasione, quindi il realtime non consegnava loro nessun evento e pesava soltanto sul database.
   useEffect(() => {
-    void refetch();
     if (!station) return;
-    const stopPolling = pollWhileVisible(() => void refetch(), 8_000);
+    const stopUpdates = watchVisibleQueue(
+      refetch,
+      (notify, setConnected) =>
+        subscribeQueueChannel(
+          `lag:fulfillment:${station}`,
+          (channel) => channel.on("broadcast", { event: "queue_changed" }, notify),
+          setConnected,
+        ),
+      FULFILLMENT_QUEUE_TIMING,
+    );
     return () => {
       queueRequestId.current += 1;
-      stopPolling();
+      stopUpdates();
     };
   }, [refetch, station]);
 

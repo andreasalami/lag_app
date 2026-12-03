@@ -65,6 +65,10 @@ npm run stress:edge-staff
   consegne, capienza cucina, chiusura evento durante tutto il resto, ordini al banco,
   idempotenza, limiti. Variabili: `LOADTEST_ROUNDS`, `LOADTEST_SEED`,
   `LOADTEST_SCENARIOS`, `LOADTEST_MAX_SECONDS`, `LOADTEST_JSON_OUT`.
+  Lo scenario `mass` combina invii e letture pubbliche, casse e postazioni di
+  ritiro. Riporta il numero di richieste e le latenze p50 e p95 per le letture
+  principali. Le latenze includono l’avvio di `psql` e descrivono il cluster
+  di test, senza gateway o rete di produzione.
 - `edge-staff.mjs`: modifiche dello staff a menu, scorte, scaletta, torneo e permessi
   durante il servizio. Variabili: `LOADTEST_SCENARIOS`, `LOADTEST_SEED`,
   `LOADTEST_ROUNDS`, `LOADTEST_BUDGET_SECONDS`, `LOADTEST_REPORT`.

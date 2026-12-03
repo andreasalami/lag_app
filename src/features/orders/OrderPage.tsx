@@ -12,6 +12,7 @@ import {
   fetchOrderStatusUpdates,
   isPublicOrderStatus,
   openEventId,
+  ordersToPoll,
   readOrderHistory,
   saveOrderHistory,
   type PublicOrderStatus,
@@ -19,6 +20,7 @@ import {
   pruneOrderHistory,
 } from "./orderHistory";
 import { OrderMenu } from "./OrderMenu";
+import { readOrderingCatalog } from "./publicCatalog";
 import { getOrCreateRecoveryToken, recoveryOrderQr } from "./orderRecovery";
 import { ALLERGENS, cartChangeMessage, orderingReasonMessage, priceFormatter, submitFailure } from "./orderUtils";
 import {
@@ -69,6 +71,9 @@ export function OrderPage({ startFresh = false }: { startFresh?: boolean }) {
   const [newOrderMessage, setNewOrderMessage] = useState<string | null>(null);
   const requestIdentityRef = useRef({ requestId: crypto.randomUUID(), qrToken: crypto.randomUUID() });
   const historyRef = useRef(orderHistory);
+  const catalogRequest = useRef(0);
+  const statusRequest = useRef(0);
+  const statusReadInFlight = useRef(false);
   const [restoreToken, setRestoreToken] = useState(() =>
     new URLSearchParams(location.hash.split("?")[1] ?? "").get("recupero"),
   );
@@ -78,29 +83,31 @@ export function OrderPage({ startFresh = false }: { startFresh?: boolean }) {
     historyRef.current = orderHistory;
   }, [orderHistory]);
 
-  const refreshOrderStatuses = useCallback(async (orders = historyRef.current) => {
+  const refreshOrderStatuses = useCallback(async (orders: StoredOrder[]) => {
     if (orders.length === 0) return;
+    const request = ++statusRequest.current;
     const updates = await fetchOrderStatusUpdates(orders);
-    if (updates.size === 0) return;
+    if (request !== statusRequest.current || updates.size === 0) return;
     setOrderHistory((current) => {
       const next = applyStatusUpdates(current, updates);
-      saveOrderHistory(next);
+      if (next !== current) saveOrderHistory(next);
       historyRef.current = next;
       return next;
     });
     setSubmittedOrder((current) => (current ? applyStatusUpdates([current], updates)[0] : null));
   }, []);
 
-  async function loadCatalog(restoreLatestOrder = false) {
+  async function loadCatalog(restoreLatestOrder = false, fresh = true) {
+    const request = ++catalogRequest.current;
     setLoading(true);
     setLoadError(null);
-    const { data, error } = await supabase.rpc("get_ordering_catalog");
-    if (error || !data) {
+    const nextCatalog = await readOrderingCatalog(fresh);
+    if (request !== catalogRequest.current) return null;
+    if (!nextCatalog) {
       setLoadError("Menu ordinazioni non disponibile. Controlla la connessione e riprova.");
       setLoading(false);
       return null;
     }
-    const nextCatalog = data as OrderingCatalog;
     setCatalog(nextCatalog);
     const eventId = openEventId(nextCatalog);
     const currentHistory = pruneOrderHistory(eventId);
@@ -114,17 +121,29 @@ export function OrderPage({ startFresh = false }: { startFresh?: boolean }) {
       setShowIntro(!readPendingOrder() && latest === null);
     }
     setLoading(false);
-    void refreshOrderStatuses(currentHistory);
+    void refreshOrderStatuses(
+      ordersToPoll(currentHistory, restoreLatestOrder ? currentHistory[0]?.order_id : submittedOrder?.order_id),
+    );
     return nextCatalog;
   }
 
   useEffect(() => {
-    if (!restoreToken) void loadCatalog(!startFresh);
+    if (!restoreToken) void loadCatalog(!startFresh, false);
     // Il catalogo iniziale e lo storico si caricano una sola volta all'apertura.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [startFresh]);
 
-  useEffect(() => pollWhileVisible(() => void refreshOrderStatuses(), 30_000), [refreshOrderStatuses]);
+  const viewedOrderId = submittedOrder?.order_id;
+  useEffect(() => {
+    if (restoreToken) return;
+    return pollWhileVisible(() => {
+      if (statusReadInFlight.current) return;
+      statusReadInFlight.current = true;
+      void refreshOrderStatuses(ordersToPoll(historyRef.current, viewedOrderId)).finally(() => {
+        statusReadInFlight.current = false;
+      });
+    }, 30_000);
+  }, [refreshOrderStatuses, restoreToken, viewedOrderId]);
 
   // Il menu può cambiare mentre il cliente ordina (prodotto sospeso, eliminato, terminato o con
   // un prezzo nuovo). A ogni rilettura il carrello si riallinea e dice che cosa è cambiato:
@@ -349,7 +368,7 @@ export function OrderPage({ startFresh = false }: { startFresh?: boolean }) {
     setSubmittedOrder(order);
     setSubmitError(null);
     window.scrollTo({ top: 0, behavior: "smooth" });
-    void refreshOrderStatuses();
+    void refreshOrderStatuses(ordersToPoll([order], order.order_id));
   }
 
   async function startNewOrder() {
@@ -440,7 +459,11 @@ export function OrderPage({ startFresh = false }: { startFresh?: boolean }) {
         offerCopy={showCopyPrompt}
         onCopyHandled={() => setShowCopyPrompt(false)}
         onViewOrder={viewOrder}
-        onRefreshStatuses={() => refreshOrderStatuses()}
+        onRefreshStatuses={() =>
+          refreshOrderStatuses(
+            historyRef.current.filter((item) => !item.event_closed_at && item.status !== "annullato"),
+          )
+        }
         onStartNewOrder={() => void startNewOrder()}
         startingNewOrder={startingNewOrder}
         newOrderMessage={newOrderMessage}

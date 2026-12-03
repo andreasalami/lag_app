@@ -189,6 +189,7 @@ const statsFor = (scenario) => {
       warnings: {},
       failedRounds: new Set(),
       outcomes: {},
+      readLatencies: {},
     });
   return stats.get(scenario);
 };
@@ -231,6 +232,7 @@ async function call(op, promise, meta = {}) {
     code: result.error?.code ?? null,
     message: messageOf(result.error),
     data: result.data,
+    ms: result.ms,
   };
   ctx.calls.push(entry);
   result.entry = entry;
@@ -370,6 +372,10 @@ const catalogRead = () => call("catalog", rpc("get_ordering_catalog", [], asPubl
 const cashierList = () => call("cashier_list", rpc("get_cashier_pending_orders", [], asCassa));
 const claimsList = () => call("claims_list", rpc("get_cashier_claims", [], asCassa));
 const kitchenQueue = () => call("kitchen_queue", rpc("get_fulfillment_queue", [lit("cucina")], asCook));
+const stationState = (station) =>
+  call("fulfillment_state", rpc("get_fulfillment_station_state", [lit(station)], userFor(station)));
+const stationAvailability = (area) =>
+  call("fulfillment_availability", rpc("get_fulfillment_availability", [lit(area)], userFor(area)));
 const expireReservations = () => call("expiry_worker", rpc("expire_unpaid_orders", []));
 const publicStatuses = (tokens) =>
   call("public_statuses", rpc("get_public_order_statuses", [`array[${tokens.map(lit).join(",")}]::text[]`], asPublic));
@@ -581,10 +587,24 @@ async function checkDeliveryJournal() {
 
 /** Quante volte ogni operazione ha avuto ciascun esito: prova che le gare si sono davvero verificate. */
 function tally() {
-  const { outcomes } = statsFor(ctx.scenario);
+  const { outcomes, readLatencies } = statsFor(ctx.scenario);
   for (const entry of ctx.calls) {
     const key = `${entry.probe ? "probe:" : ""}${entry.op}:${entry.ok ? "ok" : entry.message.split(":")[0].slice(0, 36)}`;
     outcomes[key] = (outcomes[key] ?? 0) + 1;
+    if (
+      entry.ok &&
+      [
+        "status",
+        "catalog",
+        "public_statuses",
+        "cashier_list",
+        "fulfillment_state",
+        "fulfillment_availability",
+      ].includes(entry.op) &&
+      Number.isFinite(entry.ms)
+    ) {
+      (readLatencies[entry.op] ??= []).push(entry.ms);
+    }
   }
 }
 
@@ -2285,7 +2305,16 @@ async function massRound() {
   const kinds = ["payDeliver", "payDeliver", "payDeliver", "partialUndo", "cancel", "abandon", "twoDesks", "retry"];
   const orders = await Promise.all(range(48).map(() => newOrder(linesOf("any"))));
   const qrs = orders.map((order) => order.qr);
-  const traffic = [expireReservations, ...range(24).map(() => pick(expiryTraffic(qrs)))];
+  const traffic = [
+    expireReservations,
+    catalogRead,
+    cashierList,
+    () => publicStatuses(qrs),
+    ...["cucina", "secondi", "birre"].flatMap((station) => range(4).map(() => () => stationState(station))),
+    () => stationAvailability("cucina"),
+    () => stationAvailability("bar"),
+    ...range(24).map(() => pick(expiryTraffic(qrs))),
+  ];
   await gated(() =>
     Promise.all([burst(traffic, 400), ...orders.map((order, index) => massChain(order, kinds[index % kinds.length]))]),
   );
@@ -2321,11 +2350,19 @@ const scenarios = {};
 const warnings = [];
 for (const [name, scenarioStats] of stats) {
   const failureRules = Object.entries(scenarioStats.failures);
+  const readLatency = Object.fromEntries(
+    Object.entries(scenarioStats.readLatencies).map(([op, samples]) => {
+      const ordered = samples.sort((a, b) => a - b);
+      const percentile = (p) => Math.round(ordered[Math.ceil(p * ordered.length) - 1]);
+      return [op, { requests: ordered.length, p50_ms: percentile(0.5), p95_ms: percentile(0.95) }];
+    }),
+  );
   scenarios[name] = {
     rounds: scenarioStats.rounds,
     skipped_rounds: scenarioStats.skipped ?? 0,
     calls: scenarioStats.calls,
     outcomes: Object.fromEntries(Object.entries(scenarioStats.outcomes).sort(([a], [b]) => a.localeCompare(b))),
+    read_latency: readLatency,
     failed_rounds: scenarioStats.failedRounds.size,
     seconds: Math.round(scenarioStats.ms / 1000),
     status: failureRules.length === 0 ? "PASS" : "FAIL",

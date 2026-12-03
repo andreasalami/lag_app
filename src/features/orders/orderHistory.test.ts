@@ -2,9 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 import {
   ORDER_HISTORY_KEY,
   addOrderToHistory,
+  applyStatusUpdates,
   fetchOrderStatusUpdates,
   openEventId,
   ordersForEvent,
+  ordersToPoll,
   pruneOrderHistory,
   readOrderHistory,
   saveOrderHistory,
@@ -68,6 +70,23 @@ describe("orderHistory", () => {
     expect(ordersForEvent([order("order-1"), order("order-2", "event-2")], "event-2")).toEqual([
       order("order-2", "event-2"),
     ]);
+  });
+
+  it("interroga gli ordini recuperabili quando sono attivi o quando si guarda il ritiro", () => {
+    const open = order("order-1");
+    const done = { ...order("order-2"), status: "consegnato" as const };
+    const closed = { ...order("order-3"), event_closed_at: "2026-08-24T13:00:00.000Z" };
+    const cancelled = { ...order("order-4"), status: "annullato" as const };
+    const history = [open, done, closed, cancelled];
+    expect(ordersToPoll(history, undefined)).toEqual([open]);
+    expect(ordersToPoll(history, done.order_id)).toEqual([open, done]);
+  });
+
+  it("riusa lo storico quando l’avanzamento è identico", () => {
+    const saved = { ...order("order-1"), progress: [{ station: "secondi" as const, quantity: 2, delivered: 1 }] };
+    const history = [saved];
+    const updates = new Map([[saved.order_id, { status: saved.status, progress: [...saved.progress] }]]);
+    expect(applyStatusUpdates(history, updates)).toBe(history);
   });
 
   it("aggiorna un ordine con ritiro parziale quando la cucina mette da parte il residuo", async () => {
