@@ -10,6 +10,9 @@ create function auth.uid() returns uuid language sql stable as $$ select nullif(
 create schema extensions;
 create function extensions.digest(text,text) returns bytea language sql immutable as $$ select sha256(convert_to($1,'UTF8')) $$;
 grant usage on schema public, auth to anon,authenticated,service_role;
+-- Like Supabase: every new public function and table is granted to the API roles, anon included.
+alter default privileges in schema public grant execute on functions to anon,authenticated,service_role;
+alter default privileges in schema public grant all on tables to anon,authenticated,service_role;
 create function extensions.hmac(data text, secret text, algorithm text) returns bytea language plpgsql immutable as $$
 declare k bytea:=convert_to(secret,'UTF8'); ipad bytea:=decode(repeat('00',64),'hex');opad bytea:=ipad;i integer;
 begin
