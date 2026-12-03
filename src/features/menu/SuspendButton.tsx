@@ -4,6 +4,7 @@ import { Modal } from "../../components/ui/Modal";
 import { commitmentSummary, fetchCommitments, setSuspended, type Commitment } from "./menuAvailability";
 
 type Props = {
+  disabled?: boolean;
   item: { id: string; name: string; suspended: boolean };
   /** Chiamata dopo che il database ha confermato il nuovo stato. */
   onChanged: (suspended: boolean) => void;
@@ -15,13 +16,14 @@ type Props = {
  * Sospendi/Riattiva, applicato subito. Prima di sospendere mostra quanti ordini già inviati
  * contengono il prodotto: quelli vanno comunque evasi, la sospensione vale per i successivi.
  */
-export function SuspendButton({ item, onChanged, onMissing }: Props) {
+export function SuspendButton({ item, onChanged, onMissing, disabled = false }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // undefined: finestra chiusa; null: conteggio non disponibile.
   const [confirm, setConfirm] = useState<Commitment | "none" | null | undefined>(undefined);
 
   async function apply(suspended: boolean) {
+    if (disabled) return;
     setBusy(true);
     setError(null);
     const outcome = await setSuspended(item.id, suspended);
@@ -49,7 +51,7 @@ export function SuspendButton({ item, onChanged, onMissing }: Props) {
           type="button"
           variant={item.suspended ? "staff-primary" : "staff-secondary"}
           className="px-3 py-1.5 text-xs"
-          disabled={busy}
+          disabled={busy || disabled}
           aria-pressed={item.suspended}
           onClick={() => void (item.suspended ? apply(false) : askToSuspend())}
         >
@@ -71,7 +73,7 @@ export function SuspendButton({ item, onChanged, onMissing }: Props) {
             <Button variant="staff-secondary" onClick={() => setConfirm(undefined)} disabled={busy}>
               Annulla
             </Button>
-            <Button variant="staff-primary" onClick={() => void apply(true)} disabled={busy}>
+            <Button variant="staff-primary" onClick={() => void apply(true)} disabled={busy || disabled}>
               {busy ? "Sospendo…" : "Sospendi"}
             </Button>
           </>

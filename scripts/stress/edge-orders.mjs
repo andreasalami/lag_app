@@ -370,11 +370,12 @@ const catalogRead = () => call("catalog", rpc("get_ordering_catalog", [], asPubl
 const cashierList = () => call("cashier_list", rpc("get_cashier_pending_orders", [], asCassa));
 const claimsList = () => call("claims_list", rpc("get_cashier_claims", [], asCassa));
 const kitchenQueue = () => call("kitchen_queue", rpc("get_fulfillment_queue", [lit("cucina")], asCook));
+const expireReservations = () => call("expiry_worker", rpc("expire_unpaid_orders", []));
 const publicStatuses = (tokens) =>
   call("public_statuses", rpc("get_public_order_statuses", [`array[${tokens.map(lit).join(",")}]::text[]`], asPublic));
 
-/** Chi fa scattare la scadenza pigra: stato, catalogo, nuovo invio, stati pubblici, coda cassa. */
-const expiryTriggers = (qrs) => [
+/** Traffico dell'app mentre il job di scadenza è in esecuzione. */
+const expiryTraffic = (qrs) => [
   statusRead,
   catalogRead,
   cashierList,
@@ -491,6 +492,7 @@ async function resetEvent({ limit = 100, stock = {}, evenings = 1 } = {}) {
     .map(([id, value]) => `(${lit(id)}::uuid, ${value === null ? "null" : value}::integer)`)
     .join(", ");
   await admin_sql(`truncate public.orders cascade;
+delete from lag_private.order_event_numbers;
 delete from public.order_events where not is_current;
 update public.order_events set opens_at = now() - interval '1 minute', closes_at = now() + interval '2 hours',
   manual_closed = false, permanently_closed_at = null, final_report = null, max_pending_orders = ${limit}, evening_count = ${evenings}
@@ -599,7 +601,12 @@ async function checkPublicView() {
   if (read.error) return record("public_statuses_failed", { error: read.error });
   const ids = read.data.map((row) => row.order_id);
   const rows =
-    (await admin_sql(`select coalesce(json_agg(json_build_object('id', o.id, 'status', o.status, 'kitchen', o.kitchen_state, 'progress', coalesce((
+    (await admin_sql(`select coalesce(json_agg(json_build_object('id', o.id,
+      'status', case when o.status = 'in_attesa_pagamento'
+        and o.created_at <= statement_timestamp() - interval '60 minutes'
+        and not exists (select 1 from public.order_claim_devices c where c.order_id = o.id and c.expires_at > statement_timestamp())
+        then 'annullato' else o.status end,
+      'kitchen', o.kitchen_state, 'progress', coalesce((
       select json_agg(json_build_object('station', station, 'quantity', q, 'delivered', d) order by station)
       from (select station, sum(quantity)::integer q, sum(delivered_quantity)::integer d from public.order_fulfillment_items where order_id = o.id group by station) g), '[]'::json))), '[]')
       from public.orders o where o.id = any(${idList(ids)})`)) ?? [];
@@ -1101,11 +1108,12 @@ async function cancelRound() {
   const plan = [
     ...pure.flatMap((order, index) => [0, 1, 0, 1].map((slot) => () => cancel(order, devices[index][slot]))),
     ...racing.flatMap((order, index) => [0, 1].map((slot) => () => cancel(order, devices[4 + index][slot]))),
-    ...range(5).map(() => pick(expiryTriggers(qrs))),
+    expireReservations,
+    ...range(5).map(() => pick(expiryTraffic(qrs))),
   ];
   await gated(() => burst(plan, 160));
   await wait(220); // anche il claim più lungo è scaduto
-  await statusRead(); // la scadenza pigra chiude ciò che l'annullo non ha preso
+  must(await expireReservations(), "scadenza dopo gli annullamenti");
   const states = await orderStates();
   for (const order of pure) {
     const results = callsFor(order.id, "cancel");
@@ -1130,8 +1138,8 @@ async function cancelRound() {
 }
 
 // ---------------------------------------------------------------------------------------
-// 3. Scadenza a 60 minuti: durante il pagamento, durante la presa in carico, con molti
-//    chiamanti che la fanno scattare insieme.
+// 3. Scadenza a 60 minuti: durante il pagamento, durante la presa in carico, con
+//    letture e tentativi concorrenti di eseguire il job.
 // ---------------------------------------------------------------------------------------
 async function expiryRound() {
   await resetEvent({ stock: { birra: 400 } });
@@ -1167,11 +1175,12 @@ async function expiryRound() {
       const claimed = await claim(order, device, "cassa_2");
       if (!claimed.error) await pay(order, device, "cassa_2");
     }),
-    ...range(22).map(() => pick(expiryTriggers(qrs))),
+    expireReservations,
+    ...range(22).map(() => pick(expiryTraffic(qrs))),
   ];
   await gated(() => burst(plan, 110));
   await wait(200);
-  await statusRead();
+  must(await expireReservations(), "scadenza dopo i pagamenti");
   const states = await orderStates();
   for (const order of claimedAged) {
     const pays = callsFor(order.id, "pay");
@@ -1230,10 +1239,15 @@ async function expiryRound() {
   );
   await gated(() =>
     burst(
-      range(32).map(() => pick(expiryTriggers([...old, ...guarded].map((order) => order.qr)))),
+      [
+        expireReservations,
+        expireReservations,
+        ...range(32).map(() => pick(expiryTraffic([...old, ...guarded].map((order) => order.qr)))),
+      ],
       120,
     ),
   );
+  must(await expireReservations(), "scadenza dopo le richieste concorrenti");
   const flood = await orderStates();
   for (const order of old)
     expect(flood.get(order.id)?.status === "annullato", "flood_expiry_missed_order", {
@@ -1450,7 +1464,7 @@ async function kitchenRound() {
       { order: order.id, message: payment?.message },
     );
   }
-  await kitchenQueue(); // la lettura della coda promuove chi aspetta: dopo, nessuno deve restare fermo con posti liberi
+  await admin_sql("select lag_private.promote_current_kitchen_queue()");
   const heal = await admin_sql(
     `select json_build_object('waiting', count(*) filter (where kitchen_state = 'waiting' and status in ('pagato', 'ritiro_parziale')),
        'occupied', public.kitchen_occupied((select id from public.order_events where is_current))) from public.orders`,
@@ -2000,7 +2014,7 @@ async function idempotencyRound() {
       ),
       burst(
         [
-          statusRead,
+          expireReservations,
           ...range(3).map(() => () => submit(expired.lines, { requestId: expired.requestId, qr: expired.qr })),
         ],
         80,
@@ -2238,7 +2252,7 @@ async function boundariesRound(round) {
 
 // ---------------------------------------------------------------------------------------
 // 9. Molti ordini insieme: decine di catene (presa in carico, pagamento, consegne, annulli,
-//    retry) partono nello stesso istante, con letture che fanno scattare la scadenza.
+//    retry) partono nello stesso istante insieme al job di scadenza e alle letture.
 // ---------------------------------------------------------------------------------------
 async function massChain(order, kind) {
   const device = uuid();
@@ -2271,9 +2285,9 @@ async function massRound() {
   const kinds = ["payDeliver", "payDeliver", "payDeliver", "partialUndo", "cancel", "abandon", "twoDesks", "retry"];
   const orders = await Promise.all(range(48).map(() => newOrder(linesOf("any"))));
   const qrs = orders.map((order) => order.qr);
-  const readers = range(24).map(() => pick(expiryTriggers(qrs)));
+  const traffic = [expireReservations, ...range(24).map(() => pick(expiryTraffic(qrs)))];
   await gated(() =>
-    Promise.all([burst(readers, 400), ...orders.map((order, index) => massChain(order, kinds[index % kinds.length]))]),
+    Promise.all([burst(traffic, 400), ...orders.map((order, index) => massChain(order, kinds[index % kinds.length]))]),
   );
 }
 

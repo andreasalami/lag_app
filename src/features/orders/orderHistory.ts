@@ -17,6 +17,7 @@ export type StoredOrder = SubmittedOrder & {
   saved_at: string;
   progress?: FulfillmentProgress[];
   recovery_enabled?: boolean;
+  recovery_token?: string;
   event_closed_at?: string | null;
 };
 
@@ -131,7 +132,7 @@ export function orderStatusClassName(status: PublicOrderStatus) {
 type StatusUpdate = Pick<StoredOrder, "status" | "progress"> &
   Partial<Pick<StoredOrder, "kitchen_state" | "preparation_mode">>;
 
-const KITCHEN_STATES = new Set<KitchenState>(["none", "reserved", "dormant", "waiting", "active", "done"]);
+const KITCHEN_STATES = new Set<KitchenState>(["none", "reserved", "dormant", "waiting", "active", "parked", "done"]);
 
 /** Chiede al server lo stato aggiornato degli ordini, a lotti di 50 token QR. */
 export async function fetchOrderStatusUpdates(orders: StoredOrder[]) {

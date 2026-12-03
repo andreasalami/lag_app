@@ -311,6 +311,23 @@ Il menu si modifica anche nel mezzo del servizio, senza danneggiare gli ordini.
    una sola transazione); la storia sta in `supabase/migrations/`. La CI applica
    entrambi su due database PGlite isolati e confronta l'intero catalogo, così i
    due non possono divergere senza far fallire il build.
+- Per ordini manuali, ritiri e salvataggi del menu, la richiesta in sospeso
+  resta sul dispositivo fino alla ricevuta del server. Applica la migrazione
+  `20261201100000_retry_safe_staff_operations` prima del frontend e tieni
+  `lag_private` fuori dagli schemi esposti dall’API. Dopo il deploy ricarica
+  le schermate delle postazioni così usano le nuove RPC.
+- La migrazione `20261201113000_concurrent_order_writes` inizializza la
+  numerazione per evento a partire dagli ordini esistenti. Durante
+  l'inizializzazione blocca le scritture degli ordini. La chiusura dell'evento
+  attende ancora tutte le operazioni in corso.
+- Abilita Supabase Cron (`pg_cron`) prima di applicare la migrazione
+  `20261201130000_kitchen_hold_and_order_maintenance` e distribuisci poi il
+  frontend. Verifica in Supabase che `lag-order-expiry`, `lag-order-privacy` e
+  `lag-kitchen-queue` abbiano esecuzioni riuscite. Se abiliti Cron in seguito,
+  esegui `select lag_private.schedule_order_jobs();` come `postgres` nel SQL Editor.
+- Dalla vista generale della cucina, lo staff può mettere da parte un ordine
+  pagato per liberare un posto. Quando il cliente torna, lo staff apre l’ordine
+  con il QR originale o con il numero e rimette in coda il cibo residuo.
 
 ## Limiti noti
 
@@ -320,11 +337,11 @@ Il menu si modifica anche nel mezzo del servizio, senza danneggiare gli ordini.
   idempotenza e cap di coda. Se `TURNSTILE_SECRET_KEY` o `ORDER_ALLOWED_ORIGINS`
   non sono configurate sulla funzione, l'ordinazione online si spegne invece di
   aprirsi: gli ordini si prendono in cassa.
-- Gli ordini non pagati scadono dopo 60 minuti, ma la scadenza è *pigra*: viene
-  applicata quando qualcuno legge lo stato delle ordinazioni, non da uno
-  scheduler. Se per un'ora nessuno apre l'app, le scorte restano prenotate fino
-  alla lettura successiva. È una scelta per non dipendere da infrastruttura a
-  pagamento, non una svista.
+- Le prenotazioni senza una sessione di cassa attiva scadono dopo 60 minuti.
+  Le letture mostrano subito la scadenza. Cron restituisce le porzioni a lotti
+  ogni 10 secondi e ripulisce i dati personali scaduti ogni minuto. In caso di
+  arretrato, alcune porzioni possono tornare in vendita nei cicli successivi.
+  Un job separato controlla la coda di cucina ogni 10 secondi.
 - Le notifiche Web Push richiedono la chiave VAPID pubblica nella build e la
   Edge Function configurata con i relativi segreti; senza questi valori l'app
   mostra un errore di configurazione senza registrare il dispositivo.

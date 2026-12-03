@@ -2,7 +2,7 @@ import type { MenuCategory, MenuSection } from "../menu/menuSections";
 
 export type OrderCategory = MenuCategory;
 export type PreparationMode = "immediate" | "deferred";
-export type KitchenState = "none" | "reserved" | "dormant" | "waiting" | "active" | "done";
+export type KitchenState = "none" | "reserved" | "dormant" | "waiting" | "active" | "parked" | "done";
 export type OrderStatus = "in_attesa_pagamento" | "pagato" | "ritiro_parziale" | "consegnato" | "annullato";
 
 export type OrderMenuItem = {

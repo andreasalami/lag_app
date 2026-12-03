@@ -253,6 +253,7 @@ async function resetAll(items = []) {
     )
     .join(", ");
   await admin_sql(`truncate public.orders cascade;
+delete from lag_private.order_event_numbers;
 delete from public.order_events where id <> ${lit(eventId)};
 update public.order_events set is_current = true, name = 'Evento corrente', opens_at = now() - interval '1 minute',
   closes_at = now() + interval '1 hour', manual_closed = false, permanently_closed_at = null, final_report = null,
@@ -625,6 +626,7 @@ async function scenarioDelete(round) {
   // Il claim dura 30 s e protegge l'ordine dalla scadenza: si simula il tempo che passa prima dei 60 minuti.
   await admin_sql("delete from public.order_claim_devices");
   await agePending(blocking);
+  await admin_sql("select public.expire_unpaid_orders()");
   const probe = await probeOutage(Z, placed.get(paid.order_id).token);
   matrix.unpaid.expiry_probe = probe;
   const claimAfter = await call(
@@ -779,6 +781,7 @@ async function scenarioRecovery(round) {
        values (${lit(o.X.id)}, ${lit(o.X.category)}, ${lit(o.X.subcategory)}, ${lit(o.X.name)}, ${o.X.price}, 1000, 1000)`,
       asRole("staff"),
     );
+    await admin_sql("select public.expire_unpaid_orders()");
     const after = await probeOutage(o.Z, o.token);
     const status = await admin_sql(`select status from public.orders where id = ${lit(o.blocking.order_id)}`);
     out.readd_same_id_direct_insert_outside_app = {
@@ -1169,7 +1172,9 @@ async function suspendTrial({ rate, think }, windowMs) {
           function: "apply_order_stock restituisce le porzioni: la sospensione deve restare",
         });
       await agePending(unpaid.slice(1));
-      await rpc("get_ordering_status", [], asPublic);
+      while ((await admin_sql("select public.expire_unpaid_orders()")) > 0) {
+        // Il job successivo completa il resto del lotto di prova.
+      }
       result.stock_after_expiry = await stockOf(F.id);
     }
   }
