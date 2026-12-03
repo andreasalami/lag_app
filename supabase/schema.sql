@@ -2616,4 +2616,22 @@ $$;
 revoke execute on function public.get_menu_item_commitments() from public, anon;
 grant execute on function public.get_menu_item_commitments() to authenticated;
 
+-- ============================================================
+-- ACCESSO SENZA LOGIN (anon)
+-- ============================================================
+-- Ultimo blocco di proposito: chiude anche ciò che i comandi sopra hanno appena creato.
+-- anon chiama solo le funzioni della pagina pubblica e non scrive su nessuna tabella;
+-- gli oggetti creati in futuro non gli vengono concessi in automatico.
+revoke execute on all functions in schema public from anon;
+grant execute on function public.get_ordering_status() to anon;
+grant execute on function public.get_ordering_catalog() to anon;
+grant execute on function public.get_public_order_statuses(text[]) to anon;
+grant execute on function public.recover_order_history(text, uuid) to anon;
+grant execute on function public.has_push_subscription(text, text) to anon;
+revoke insert, update, delete, truncate, references, trigger on all tables in schema public from anon;
+alter default privileges for role postgres revoke execute on functions from public;
+alter default privileges for role postgres in schema public revoke execute on functions from anon;
+alter default privileges for role postgres in schema public
+  revoke insert, update, delete, truncate, references, trigger on tables from anon;
+
 commit;
