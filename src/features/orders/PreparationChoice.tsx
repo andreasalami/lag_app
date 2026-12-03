@@ -53,6 +53,8 @@ export function kitchenMessage(state: KitchenState | undefined) {
     return "Pagato · Cibo da attivare. Mostra il QR in cucina quando vuoi far partire la preparazione, prima della chiusura del servizio.";
   if (state === "waiting")
     return "Cibo attivato · In attesa di un posto in cucina. Non serve scansionare di nuovo il QR.";
+  if (state === "parked")
+    return "Il cibo è già pagato. Mostra lo stesso QR in cucina prima della chiusura per rimettere in coda ciò che resta da ritirare.";
   if (state === "active") return "Il cibo è nella coda di preparazione.";
   if (state === "done") return "Il cibo è stato ritirato.";
   return null;
@@ -68,7 +70,9 @@ export function PreparationStatus({ state }: { state: KitchenState | undefined }
         ? "In attesa di un posto in cucina"
         : state === "active"
           ? "Preparazione avviata"
-          : "Cibo ritirato";
+          : state === "parked"
+            ? "Cibo messo da parte"
+            : "Cibo ritirato";
   return (
     <section
       role="status"

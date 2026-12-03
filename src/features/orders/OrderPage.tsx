@@ -4,7 +4,7 @@ import { Modal } from "../../components/ui/Modal";
 import { TurnstileChallenge } from "../../components/ui/TurnstileChallenge";
 import { appHref, pollWhileVisible } from "../../lib/browser";
 import { supabase } from "../../lib/supabaseClient";
-import { addToCart, cartTotal, removeOneFromCart, type Cart } from "./cart";
+import { addToCart, cartTotal, reconcileCart, removeOneFromCart, type Cart } from "./cart";
 import { CartPanel } from "./CartPanel";
 import {
   addOrderToHistory,
@@ -12,6 +12,7 @@ import {
   fetchOrderStatusUpdates,
   isPublicOrderStatus,
   openEventId,
+  ordersToPoll,
   readOrderHistory,
   saveOrderHistory,
   type PublicOrderStatus,
@@ -19,8 +20,9 @@ import {
   pruneOrderHistory,
 } from "./orderHistory";
 import { OrderMenu } from "./OrderMenu";
-import { getOrCreateRecoveryToken, recoveryOrderQr, saveRecoveryToken } from "./orderRecovery";
-import { ALLERGENS, orderingReasonMessage, priceFormatter, submitFailure } from "./orderUtils";
+import { readOrderingCatalog } from "./publicCatalog";
+import { getOrCreateRecoveryToken, recoveryOrderQr } from "./orderRecovery";
+import { ALLERGENS, cartChangeMessage, orderingReasonMessage, priceFormatter, submitFailure } from "./orderUtils";
 import {
   clearPendingOrder,
   clearPendingOrdersOutside,
@@ -69,6 +71,9 @@ export function OrderPage({ startFresh = false }: { startFresh?: boolean }) {
   const [newOrderMessage, setNewOrderMessage] = useState<string | null>(null);
   const requestIdentityRef = useRef({ requestId: crypto.randomUUID(), qrToken: crypto.randomUUID() });
   const historyRef = useRef(orderHistory);
+  const catalogRequest = useRef(0);
+  const statusRequest = useRef(0);
+  const statusReadInFlight = useRef(false);
   const [restoreToken, setRestoreToken] = useState(() =>
     new URLSearchParams(location.hash.split("?")[1] ?? "").get("recupero"),
   );
@@ -78,29 +83,31 @@ export function OrderPage({ startFresh = false }: { startFresh?: boolean }) {
     historyRef.current = orderHistory;
   }, [orderHistory]);
 
-  const refreshOrderStatuses = useCallback(async (orders = historyRef.current) => {
+  const refreshOrderStatuses = useCallback(async (orders: StoredOrder[]) => {
     if (orders.length === 0) return;
+    const request = ++statusRequest.current;
     const updates = await fetchOrderStatusUpdates(orders);
-    if (updates.size === 0) return;
+    if (request !== statusRequest.current || updates.size === 0) return;
     setOrderHistory((current) => {
       const next = applyStatusUpdates(current, updates);
-      saveOrderHistory(next);
+      if (next !== current) saveOrderHistory(next);
       historyRef.current = next;
       return next;
     });
     setSubmittedOrder((current) => (current ? applyStatusUpdates([current], updates)[0] : null));
   }, []);
 
-  async function loadCatalog(restoreLatestOrder = false) {
+  async function loadCatalog(restoreLatestOrder = false, fresh = true) {
+    const request = ++catalogRequest.current;
     setLoading(true);
     setLoadError(null);
-    const { data, error } = await supabase.rpc("get_ordering_catalog");
-    if (error || !data) {
+    const nextCatalog = await readOrderingCatalog(fresh);
+    if (request !== catalogRequest.current) return null;
+    if (!nextCatalog) {
       setLoadError("Menu ordinazioni non disponibile. Controlla la connessione e riprova.");
       setLoading(false);
       return null;
     }
-    const nextCatalog = data as OrderingCatalog;
     setCatalog(nextCatalog);
     const eventId = openEventId(nextCatalog);
     const currentHistory = pruneOrderHistory(eventId);
@@ -114,17 +121,43 @@ export function OrderPage({ startFresh = false }: { startFresh?: boolean }) {
       setShowIntro(!readPendingOrder() && latest === null);
     }
     setLoading(false);
-    void refreshOrderStatuses(currentHistory);
+    void refreshOrderStatuses(
+      ordersToPoll(currentHistory, restoreLatestOrder ? currentHistory[0]?.order_id : submittedOrder?.order_id),
+    );
     return nextCatalog;
   }
 
   useEffect(() => {
-    if (!restoreToken) void loadCatalog(!startFresh);
+    if (!restoreToken) void loadCatalog(!startFresh, false);
     // Il catalogo iniziale e lo storico si caricano una sola volta all'apertura.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [startFresh]);
 
-  useEffect(() => pollWhileVisible(() => void refreshOrderStatuses(), 30_000), [refreshOrderStatuses]);
+  const viewedOrderId = submittedOrder?.order_id;
+  useEffect(() => {
+    if (restoreToken) return;
+    return pollWhileVisible(() => {
+      if (statusReadInFlight.current) return;
+      statusReadInFlight.current = true;
+      void refreshOrderStatuses(ordersToPoll(historyRef.current, viewedOrderId)).finally(() => {
+        statusReadInFlight.current = false;
+      });
+    }, 30_000);
+  }, [refreshOrderStatuses, restoreToken, viewedOrderId]);
+
+  // Il menu può cambiare mentre il cliente ordina (prodotto sospeso, eliminato, terminato o con
+  // un prezzo nuovo). A ogni rilettura il carrello si riallinea e dice che cosa è cambiato:
+  // l'ordine parte solo con prodotti disponibili e con un totale che il cliente ha visto.
+  useEffect(() => {
+    if (!catalog?.accepting) return;
+    const result = reconcileCart(cart, catalog.items);
+    if (!result.changed) return;
+    setCart(result.cart);
+    setCartError(cartChangeMessage(result));
+    setCartExpanded(true);
+    // Solo quando arriva un catalogo nuovo: le modifiche del cliente al carrello non lo riattivano.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catalog]);
 
   const lines = useMemo(() => Object.values(cart), [cart]);
   const total = cartTotal(lines);
@@ -247,6 +280,9 @@ export function OrderPage({ startFresh = false }: { startFresh?: boolean }) {
             p_expected_event_id: pending.eventId,
             p_recovery_token: pending.recoveryToken ?? null,
             p_preparation_mode: pending.preparationMode ?? "immediate",
+            // Il totale che il cliente ha confermato: se un prezzo è cambiato il server rifiuta
+            // con price_changed e il cliente rivede il carrello aggiornato.
+            p_expected_total: Math.round(cartTotal(pending.items) * 100) / 100,
           },
         },
       });
@@ -296,6 +332,7 @@ export function OrderPage({ startFresh = false }: { startFresh?: boolean }) {
         ...order,
         alias: order.alias ?? pending.alias,
         recovery_enabled: Boolean(pending.recoveryToken),
+        recovery_token: pending.recoveryToken,
         status: isPublicOrderStatus((data as { status?: unknown }).status)
           ? (data as { status: PublicOrderStatus }).status
           : "in_attesa_pagamento",
@@ -331,7 +368,7 @@ export function OrderPage({ startFresh = false }: { startFresh?: boolean }) {
     setSubmittedOrder(order);
     setSubmitError(null);
     window.scrollTo({ top: 0, behavior: "smooth" });
-    void refreshOrderStatuses();
+    void refreshOrderStatuses(ordersToPoll([order], order.order_id));
   }
 
   async function startNewOrder() {
@@ -368,7 +405,6 @@ export function OrderPage({ startFresh = false }: { startFresh?: boolean }) {
       ...historyRef.current.filter((order) => !restored.some((item) => item.order_id === order.order_id)),
     ];
     const saved = saveOrderHistory(merged);
-    for (const order of restored) saveRecoveryToken(order.event_id, restoreToken);
     historyRef.current = merged;
     setOrderHistory(merged);
     setSubmittedOrder(restored[0]);
@@ -423,7 +459,11 @@ export function OrderPage({ startFresh = false }: { startFresh?: boolean }) {
         offerCopy={showCopyPrompt}
         onCopyHandled={() => setShowCopyPrompt(false)}
         onViewOrder={viewOrder}
-        onRefreshStatuses={() => refreshOrderStatuses()}
+        onRefreshStatuses={() =>
+          refreshOrderStatuses(
+            historyRef.current.filter((item) => !item.event_closed_at && item.status !== "annullato"),
+          )
+        }
         onStartNewOrder={() => void startNewOrder()}
         startingNewOrder={startingNewOrder}
         newOrderMessage={newOrderMessage}
@@ -472,6 +512,13 @@ export function OrderPage({ startFresh = false }: { startFresh?: boolean }) {
         aria-hidden="true"
         className="absolute left-[-10000px] h-px w-px overflow-hidden"
       />
+
+      {/* Con il carrello svuotato da una modifica al menu il pannello del carrello non c'è: l'avviso va qui. */}
+      {cartError && lines.length === 0 && (
+        <p role="alert" className="mt-4 rounded-sm border border-(--state-warning) p-3 text-sm text-(--state-warning)">
+          {cartError}
+        </p>
+      )}
 
       {loadError ? (
         <div className="mt-6 text-sm text-(--state-error)">

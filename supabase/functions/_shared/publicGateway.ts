@@ -1,4 +1,5 @@
 import { createClient } from "@supabase/supabase-js";
+import { isJsonObject, readJsonBody } from "./jsonBody.ts";
 
 // CORS is a browser restriction; only Siteverify authorizes anonymous creation.
 export async function handlePublicRequest(request: Request, action: "order" | "push") {
@@ -24,41 +25,18 @@ export async function handlePublicRequest(request: Request, action: "order" | "p
   const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
   if (!secret || !url || !serviceKey) return reply(503, "ordering_gateway_unconfigured");
   try {
-    // Bound actual streamed bytes, including requests with no Content-Length.
-    const reader = request.body?.getReader();
-    if (!reader) return reply(400, "invalid_body");
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      size += value.length;
-      if (size > 20000) {
-        await reader.cancel();
-        return reply(413, "invalid_body_size");
-      }
-      chunks.push(value);
-    }
-    const bytes = new Uint8Array(size);
-    let offset = 0;
-    for (const chunk of chunks) {
-      bytes.set(chunk, offset);
-      offset += chunk.length;
-    }
-    let body;
-    try {
-      body = JSON.parse(new TextDecoder().decode(bytes));
-    } catch {
-      return reply(400, "invalid_body");
-    }
+    const parsed = await readJsonBody(request, 20_000);
+    if ("status" in parsed) return reply(parsed.status, parsed.status === 413 ? "invalid_body_size" : "invalid_body");
+    const body = parsed.value;
     if (
-      !body ||
-      typeof body !== "object" ||
+      !isJsonObject(body) ||
       typeof body.turnstileToken !== "string" ||
       !body.turnstileToken ||
       body.turnstileToken.length > 2048
     )
       return reply(400, "challenge_required");
+    const args = action === "order" ? body.order : body.subscription;
+    if (!isJsonObject(args)) return reply(400, "invalid_order");
     const verification = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -70,8 +48,6 @@ export async function handlePublicRequest(request: Request, action: "order" | "p
     const proof = await verification.json();
     if (proof.success !== true || proof.action !== action || proof.hostname !== new URL(origin).hostname)
       return reply(403, "challenge_failed");
-    const args = action === "order" ? body.order : body.subscription;
-    if (!args || typeof args !== "object") return reply(400, "invalid_order");
     const client = createClient(url, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
     // Explicit fields prevent calling arbitrary functions or forwarding extra arguments.
     const { data, error } =
@@ -86,6 +62,7 @@ export async function handlePublicRequest(request: Request, action: "order" | "p
             p_expected_event_id: args.p_expected_event_id,
             p_recovery_token: args.p_recovery_token ?? null,
             p_preparation_mode: args.p_preparation_mode ?? "immediate",
+            p_expected_total: args.p_expected_total ?? null,
           })
         : await client.rpc("upsert_push_subscription", {
             p_endpoint: args.p_endpoint,
